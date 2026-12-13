@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"log/slog"
 	"net/http"
 	"os"
@@ -11,7 +12,9 @@ import (
 	"github.com/SafwanGanz/Sonicos/internal/api"
 	"github.com/SafwanGanz/Sonicos/internal/commands"
 	"github.com/SafwanGanz/Sonicos/internal/config"
+	"github.com/SafwanGanz/Sonicos/internal/functions/ai"
 	"github.com/SafwanGanz/Sonicos/internal/functions/moderation"
+	"github.com/SafwanGanz/Sonicos/internal/functions/privacy"
 	"github.com/SafwanGanz/Sonicos/internal/observability/audit"
 	"github.com/SafwanGanz/Sonicos/internal/owner"
 	_ "github.com/SafwanGanz/Sonicos/internal/plugins"
@@ -47,6 +50,9 @@ func Bootstrap(ctx context.Context) (*App, error) {
 	slog.SetDefault(logger)
 
 	owner.Set(cfg.OwnerJIDs)
+	owner.SetEnvSudo(cfg.SudoNumbers)
+	owner.SetMode(cfg.BotMode)
+	command.SetCurrentPrefix(cfg.Prefix)
 	auditLog := audit.New(logger, 1000)
 
 	registry, err := command.Default()
@@ -66,6 +72,7 @@ func Bootstrap(ctx context.Context) (*App, error) {
 		_ = db.Close()
 		return nil, err
 	}
+	processor.SetPrefixFunc(command.CurrentPrefix)
 
 	bot, err := whatsapp.NewBot(store, processor, cfg.Workers, cfg.QueueSize, logger, cfg.AutoApproveRequests, cfg.BlockedNumbers)
 	if err != nil {
@@ -92,6 +99,30 @@ func Bootstrap(ctx context.Context) (*App, error) {
 		return nil, err
 	}
 	bot.SetModerationStore(modStore)
+	if rawMode, ok, err := modStore.GetBotSetting(ctx, "bot_mode"); err != nil {
+		logger.Warn("load persisted bot mode failed", "error", err)
+	} else if ok {
+		owner.SetMode(rawMode)
+	}
+	if rawSudos, ok, err := modStore.GetBotSetting(ctx, "sudo_numbers"); err != nil {
+		logger.Warn("load persisted sudo numbers failed", "error", err)
+	} else if ok && rawSudos != "" {
+		var list []string
+		if err := json.Unmarshal([]byte(rawSudos), &list); err != nil {
+			logger.Warn("decode persisted sudo numbers failed", "error", err)
+		} else {
+			owner.SetDynamicSudo(list)
+		}
+	}
+	if rawPrefix, ok, err := modStore.GetBotSetting(ctx, "bot_prefix"); err != nil {
+		logger.Warn("load persisted bot prefix failed", "error", err)
+	} else if ok {
+		command.SetCurrentPrefix(rawPrefix)
+	}
+	logger.Info("access control initialized", "mode", owner.Mode(), "prefix", command.CurrentPrefix(), "owners", len(owner.List()), "sudo", len(owner.SudoList()))
+	ai.Configure(cfg)
+	ai.LoadFromStore(ctx, modStore)
+	privacy.LoadFromStore(ctx, modStore)
 	streaming.SetClient(bot.CallClient())
 
 	app := &App{

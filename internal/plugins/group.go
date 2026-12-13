@@ -15,6 +15,7 @@ import (
 
 	"github.com/SafwanGanz/Sonicos/internal/commands"
 	"github.com/SafwanGanz/Sonicos/internal/functions/welcomecard"
+	"github.com/SafwanGanz/Sonicos/internal/owner"
 	"github.com/SafwanGanz/Sonicos/internal/shared"
 	xdraw "golang.org/x/image/draw"
 	_ "golang.org/x/image/webp"
@@ -76,7 +77,9 @@ func requireGroupAdmin(ctx context.Context, msg command.Message, reply command.R
 	if !ok || err != nil {
 		return command.GroupInfo{}, false, err
 	}
-	if !isParticipantAdmin(info, msg.Sender) {
+	if !owner.IsAuthorized(msg.FromMe, msg.Sender, msg.SenderAlt) &&
+		!isParticipantAdmin(info, msg.Sender) &&
+		!isParticipantAdmin(info, msg.SenderAlt) {
 		return command.GroupInfo{}, false, reply(ctx, command.Reply{Text: "Only group admins can use this command."})
 	}
 	if requireBotAdmin && (info.BotJID != "" || info.BotLID != "") && !isBotAdmin(info) {

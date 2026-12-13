@@ -24,6 +24,10 @@ func Watch(w Watcher) {
 	defaultRegistry.Watch(w)
 }
 
+func WatchDM(w Watcher) {
+	defaultRegistry.WatchDM(w)
+}
+
 func RegisterPollHandler(h PollHandler) {
 	defaultRegistry.RegisterPollHandler(h)
 }

@@ -143,8 +143,5 @@ func withRetry(ctx context.Context, attempts int, fn func(context.Context) error
 }
 
 func botPrefix() string {
-	if prefix := strings.TrimSpace(os.Getenv("BOT_PREFIX")); prefix != "" {
-		return prefix
-	}
-	return "!"
+	return command.CurrentPrefix()
 }

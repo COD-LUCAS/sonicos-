@@ -17,6 +17,7 @@ import (
 	"time"
 
 	command "github.com/SafwanGanz/Sonicos/internal/commands"
+	"github.com/SafwanGanz/Sonicos/internal/functions/tapedeck"
 )
 
 const (
@@ -41,6 +42,7 @@ type ytdlpFormat struct {
 	AudioExt       string  `json:"audio_ext"`
 	VCodec         string  `json:"vcodec"`
 	ACodec         string  `json:"acodec"`
+	Width          int     `json:"width"`
 	Height         int     `json:"height"`
 	ABR            float64 `json:"abr"`
 	TBR            float64 `json:"tbr"`
@@ -49,23 +51,40 @@ type ytdlpFormat struct {
 }
 
 type ytdlpMeta struct {
-	Title        string        `json:"title"`
-	ExtractorKey string        `json:"extractor_key"`
-	Ext          string        `json:"ext"`
-	Duration     float64       `json:"duration"`
-	IsLive       bool          `json:"is_live"`
-	Formats      []ytdlpFormat `json:"formats"`
+	Title        string                   `json:"title"`
+	Channel      string                   `json:"channel"`
+	Uploader     string                   `json:"uploader"`
+	Thumbnail    string                   `json:"thumbnail"`
+	ExtractorKey string                   `json:"extractor_key"`
+	Ext          string                   `json:"ext"`
+	VCodec       string                   `json:"vcodec"`
+	ACodec       string                   `json:"acodec"`
+	Width        int                      `json:"width"`
+	Height       int                      `json:"height"`
+	Duration     float64                  `json:"duration"`
+	IsLive       bool                     `json:"is_live"`
+	Heatmap      []tapedeck.HeatmapPoint  `json:"heatmap"`
+	Formats      []ytdlpFormat            `json:"formats"`
 }
 
 type dlOption struct {
 	Label        string
 	LabelHash    [32]byte
-	Kind         string // "video", "audio", or "gallery"
+	Kind         string // "video", "audio", "gallery", or "search"
 	FormatSpec   string
 	SortSpec     string
 	AudioBitrate string // e.g. "320K", "128K"
 	GalleryRange string // e.g. "1-10", "1"
+	SearchURL    string
+	Preset       string
 	EstBytes     int64
+}
+
+type ytdlpSearchResult struct {
+	Title    string
+	URL      string
+	Duration float64
+	Channel  string
 }
 
 type dlPollSession struct {
@@ -348,7 +367,7 @@ func formatHasVideo(f ytdlpFormat) bool {
 	if strings.EqualFold(f.VCodec, "none") {
 		return false
 	}
-	if f.VCodec != "" || f.Height > 0 {
+	if f.VCodec != "" || f.Height > 0 || f.Width > 0 {
 		return true
 	}
 	if f.VideoExt != "" && !strings.EqualFold(f.VideoExt, "none") {
@@ -358,6 +377,21 @@ func formatHasVideo(f ytdlpFormat) bool {
 		return true
 	}
 	return false
+}
+
+// formatResolution returns the shorter video edge (standard 360p/720p/1080p label basis),
+// so portrait Reels (e.g. 720x1280 or 1080x1920) resolve to 720/1080 like landscape videos.
+func formatResolution(f ytdlpFormat) int {
+	if f.Width > 0 && f.Height > 0 {
+		if f.Width < f.Height {
+			return f.Width
+		}
+		return f.Height
+	}
+	if f.Height > 0 {
+		return f.Height
+	}
+	return f.Width
 }
 
 func formatHasAudio(f ytdlpFormat) bool {
@@ -420,16 +454,21 @@ func makeOption(label, kind, formatSpec, sortSpec, audioBitrate string, estBytes
 	}
 }
 
-func videoFormatSelector(maxHeight int) string {
-	if maxHeight > 0 {
+func videoFormatSelector(maxRes int) string {
+	if maxRes > 0 {
 		return fmt.Sprintf(
 			"bestvideo[height<=%[1]d][vcodec^=avc]+bestaudio[acodec^=mp4a]/"+
+				"bestvideo[width<=%[1]d][vcodec^=avc]+bestaudio[acodec^=mp4a]/"+
 				"bestvideo[height<=%[1]d][vcodec^=avc]+bestaudio[acodec!=?none]/"+
+				"bestvideo[width<=%[1]d][vcodec^=avc]+bestaudio[acodec!=?none]/"+
 				"best[height<=%[1]d][vcodec^=avc]/"+
+				"best[width<=%[1]d][vcodec^=avc]/"+
 				"bestvideo[height<=%[1]d][vcodec!=?none]+bestaudio[acodec!=?none]/"+
 				"bestvideo[height<=%[1]d]+bestaudio/"+
-				"best[height<=%[1]d]/best",
-			maxHeight,
+				"bestvideo[width<=%[1]d][vcodec!=?none]+bestaudio[acodec!=?none]/"+
+				"bestvideo[width<=%[1]d]+bestaudio/"+
+				"best[height<=%[1]d]/best[width<=%[1]d]/best",
+			maxRes,
 		)
 	}
 	return "bestvideo[vcodec^=avc]+bestaudio[acodec^=mp4a]/" +
@@ -448,37 +487,55 @@ func buildQualityOptions(meta *ytdlpMeta, maxBytes int64) []dlOption {
 		maxBytes = maxFileSize
 	}
 
+	formats := meta.Formats
+	if len(formats) == 0 && (meta.Height > 0 || meta.Width > 0 || (meta.VCodec != "" && !strings.EqualFold(meta.VCodec, "none")) || isVideoExt(meta.Ext)) {
+		formats = []ytdlpFormat{{
+			Ext:    meta.Ext,
+			VCodec: meta.VCodec,
+			ACodec: meta.ACodec,
+			Width:  meta.Width,
+			Height: meta.Height,
+		}}
+	}
+
 	hasVideo := false
-	hasHeight := false
-	for _, f := range meta.Formats {
+	hasRes := false
+	for _, f := range formats {
 		if formatHasVideo(f) {
 			hasVideo = true
-			if f.Height > 0 {
-				hasHeight = true
+			if formatResolution(f) > 0 {
+				hasRes = true
 			}
 		}
 	}
 
 	var videoOpts []dlOption
 	if hasVideo {
-		audioBytes := estimateBestAudioBytes(meta.Formats, meta.Duration)
+		audioBytes := estimateBestAudioBytes(formats, meta.Duration)
 		tiers := []struct {
-			maxH int
-			minH int
+			maxH   int
+			minH   int
+			label  string
+			selCap int
 		}{
-			{1080, 720},
-			{720, 480},
-			{480, 360},
-			{360, 0},
+			{100000, 1080, "Best (HD+)", 0},
+			{1080, 720, "1080p", 1080},
+			{720, 480, "720p", 720},
+			{480, 360, "480p", 480},
+			{360, 0, "360p", 360},
 		}
 
-		if hasHeight {
+		if hasRes {
 			var allTierOpts []dlOption
 			for _, tier := range tiers {
 				var minEst int64
 				matched := false
-				for _, f := range meta.Formats {
-					if !formatHasVideo(f) || f.Height <= tier.minH || f.Height > tier.maxH {
+				for _, f := range formats {
+					if !formatHasVideo(f) {
+						continue
+					}
+					res := formatResolution(f)
+					if res <= tier.minH || res > tier.maxH {
 						continue
 					}
 					matched = true
@@ -493,15 +550,19 @@ func buildQualityOptions(meta *ytdlpMeta, maxBytes int64) []dlOption {
 				if !matched {
 					continue
 				}
-				label := fmt.Sprintf("🎬 Video · %dp", tier.maxH)
+				label := "🎬 Video · " + tier.label
 				if minEst > 0 {
-					label = fmt.Sprintf("🎬 Video · %dp (~%s)", tier.maxH, formatSize(minEst))
+					label = fmt.Sprintf("🎬 Video · %s (~%s)", tier.label, formatSize(minEst))
+				}
+				sortSpec := "vcodec:h264,acodec:aac,ext:mp4:m4a"
+				if tier.selCap > 0 {
+					sortSpec = fmt.Sprintf("vcodec:h264,acodec:aac,res:%d,ext:mp4:m4a", tier.selCap)
 				}
 				opt := makeOption(
 					label,
 					"video",
-					videoFormatSelector(tier.maxH),
-					fmt.Sprintf("vcodec:h264,acodec:aac,res:%d,ext:mp4:m4a", tier.maxH),
+					videoFormatSelector(tier.selCap),
+					sortSpec,
 					"",
 					minEst,
 				)
@@ -514,9 +575,11 @@ func buildQualityOptions(meta *ytdlpMeta, maxBytes int64) []dlOption {
 			if len(videoOpts) == 0 && len(allTierOpts) > 0 {
 				videoOpts = append(videoOpts, allTierOpts[len(allTierOpts)-1])
 			}
-		} else {
+		}
+
+		if len(videoOpts) == 0 {
 			var bestEst int64
-			for _, f := range meta.Formats {
+			for _, f := range formats {
 				if !formatHasVideo(f) {
 					continue
 				}
@@ -577,6 +640,111 @@ func deduplicateOptions(opts []dlOption) []dlOption {
 		out = append(out, opt)
 	}
 	return out
+}
+
+func searchYouTube(ctx context.Context, query string, maxResults int) ([]ytdlpSearchResult, error) {
+	if maxResults <= 0 || maxResults > 5 {
+		maxResults = 5
+	}
+	query = strings.TrimSpace(query)
+	if query == "" {
+		return nil, fmt.Errorf("empty search query")
+	}
+	release, err := acquireYTDLP(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+
+	searchCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
+	defer cancel()
+
+	args := []string{
+		"-J", "--flat-playlist", "--no-warnings", "--skip-download",
+		"--no-check-formats", "--socket-timeout", "15",
+	}
+	args = append(args, cookieArgs()...)
+	args = append(args, "--", fmt.Sprintf("ytsearch%d:%s", maxResults, query))
+
+	cmd := exec.CommandContext(searchCtx, ytdlpBin, args...)
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		return nil, fmt.Errorf("search failed: %v\n%s", err, truncateOutput(string(output)))
+	}
+
+	raw := extractJSONObject(output)
+	if len(raw) == 0 {
+		return nil, fmt.Errorf("no search results returned")
+	}
+
+	var parsed struct {
+		Entries []struct {
+			ID         string  `json:"id"`
+			URL        string  `json:"url"`
+			WebpageURL string  `json:"webpage_url"`
+			Title      string  `json:"title"`
+			Duration   float64 `json:"duration"`
+			Channel    string  `json:"channel"`
+			Uploader   string  `json:"uploader"`
+			LiveStatus string  `json:"live_status"`
+		} `json:"entries"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return nil, fmt.Errorf("parse search results: %w", err)
+	}
+
+	var results []ytdlpSearchResult
+	for _, e := range parsed.Entries {
+		if e.LiveStatus == "is_live" || strings.TrimSpace(e.Title) == "" {
+			continue
+		}
+		watchURL := strings.TrimSpace(e.WebpageURL)
+		if watchURL == "" {
+			if strings.HasPrefix(e.URL, "http://") || strings.HasPrefix(e.URL, "https://") {
+				watchURL = e.URL
+			} else if strings.TrimSpace(e.ID) != "" {
+				watchURL = "https://www.youtube.com/watch?v=" + strings.TrimSpace(e.ID)
+			}
+		}
+		if watchURL == "" {
+			continue
+		}
+		ch := strings.TrimSpace(e.Channel)
+		if ch == "" {
+			ch = strings.TrimSpace(e.Uploader)
+		}
+		results = append(results, ytdlpSearchResult{
+			Title:    strings.TrimSpace(e.Title),
+			URL:      watchURL,
+			Duration: e.Duration,
+			Channel:  ch,
+		})
+		if len(results) >= maxResults {
+			break
+		}
+	}
+	if len(results) == 0 {
+		return nil, fmt.Errorf("no matching tracks found")
+	}
+	return results, nil
+}
+
+func buildSearchPollOptions(results []ytdlpSearchResult, preset string) []dlOption {
+	opts := make([]dlOption, 0, len(results))
+	for i, r := range results {
+		dur := ""
+		if r.Duration > 0 {
+			dur = " (" + formatDuration(r.Duration) + ")"
+		}
+		prefix := fmt.Sprintf("%d. ", i+1)
+		titleMax := maxPollLabelRunes - len([]rune(prefix)) - len([]rune(dur))
+		label := prefix + truncateRunes(r.Title, titleMax) + dur
+		opt := makeOption(label, "search", "", "", "", 0)
+		opt.SearchURL = r.URL
+		opt.Preset = preset
+		opts = append(opts, opt)
+	}
+	return deduplicateOptions(opts)
 }
 
 func presetToOption(preset string) (dlOption, bool) {

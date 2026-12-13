@@ -12,11 +12,16 @@ import (
 
 type stubGroupService struct {
 	command.GroupService
-	info command.GroupInfo
+	info   command.GroupInfo
+	joined []command.GroupInfo
 }
 
 func (s *stubGroupService) GetInfo(_ context.Context, _ string) (command.GroupInfo, error) {
 	return s.info, nil
+}
+
+func (s *stubGroupService) ListJoined(_ context.Context) ([]command.GroupInfo, error) {
+	return s.joined, nil
 }
 
 func TestGroupInfoReturnsBannerAndStructuredCaption(t *testing.T) {

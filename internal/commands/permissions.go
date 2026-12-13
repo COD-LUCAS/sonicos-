@@ -8,6 +8,7 @@ type Permission string
 const (
 	PermEveryone   Permission = "everyone"
 	PermGroupAdmin Permission = "groupadmin"
+	PermSudo       Permission = "sudo"
 	PermOwner      Permission = "owner"
 )
 
@@ -19,6 +20,8 @@ func ParsePermission(raw string) (Permission, bool) {
 		return PermEveryone, true
 	case string(PermGroupAdmin):
 		return PermGroupAdmin, true
+	case string(PermSudo):
+		return PermSudo, true
 	case string(PermOwner):
 		return PermOwner, true
 	default:
@@ -29,7 +32,7 @@ func ParsePermission(raw string) (Permission, bool) {
 // Valid reports whether p is a known permission (empty is treated as everyone).
 func (p Permission) Valid() bool {
 	switch p {
-	case "", PermEveryone, PermGroupAdmin, PermOwner:
+	case "", PermEveryone, PermGroupAdmin, PermSudo, PermOwner:
 		return true
 	default:
 		return false

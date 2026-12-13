@@ -119,3 +119,61 @@ func TestFindMediaDocumentOctetStreamByExtension(t *testing.T) {
 		})
 	}
 }
+
+func TestDecodeMessageExtractsSenderAndChatAltJIDs(t *testing.T) {
+	// Incoming DM addressed via LID with SenderAlt phone JID.
+	dmEvt := &events.Message{
+		Message: &waE2E.Message{Conversation: proto.String("!ping")},
+	}
+	dmEvt.Info.ID = "dm-1"
+	dmEvt.Info.Chat = types.NewJID("99887766", types.HiddenUserServer)
+	dmEvt.Info.Sender = types.NewJID("99887766", types.HiddenUserServer)
+	dmEvt.Info.SenderAlt = types.NewJID("15551234567", types.DefaultUserServer)
+	dmEvt.Info.IsGroup = false
+	dmEvt.Info.IsFromMe = false
+
+	dmMsg, ok := DecodeMessage(nil, dmEvt)
+	if !ok {
+		t.Fatal("expected DecodeMessage to accept DM")
+	}
+	if dmMsg.SenderAlt != "15551234567@s.whatsapp.net" || dmMsg.ChatAlt != "15551234567@s.whatsapp.net" {
+		t.Fatalf("unexpected DM alt JIDs: senderAlt=%q chatAlt=%q", dmMsg.SenderAlt, dmMsg.ChatAlt)
+	}
+
+	// Outgoing FromMe DM addressed via LID with RecipientAlt phone JID.
+	selfDMEvt := &events.Message{
+		Message: &waE2E.Message{Conversation: proto.String("!bot off")},
+	}
+	selfDMEvt.Info.ID = "dm-2"
+	selfDMEvt.Info.Chat = types.NewJID("99887766", types.HiddenUserServer)
+	selfDMEvt.Info.Sender = types.NewJID("15550000001", types.DefaultUserServer)
+	selfDMEvt.Info.RecipientAlt = types.NewJID("15551234567", types.DefaultUserServer)
+	selfDMEvt.Info.IsGroup = false
+	selfDMEvt.Info.IsFromMe = true
+
+	selfDMMsg, ok := DecodeMessage(nil, selfDMEvt)
+	if !ok {
+		t.Fatal("expected DecodeMessage to accept FromMe DM")
+	}
+	if selfDMMsg.ChatAlt != "15551234567@s.whatsapp.net" {
+		t.Fatalf("expected ChatAlt from RecipientAlt, got %q", selfDMMsg.ChatAlt)
+	}
+
+	// Group message with LID sender and SenderAlt PN (ChatAlt must stay empty for groups).
+	grpEvt := &events.Message{
+		Message: &waE2E.Message{Conversation: proto.String("!help")},
+	}
+	grpEvt.Info.ID = "grp-1"
+	grpEvt.Info.Chat = types.NewJID("1203630001", types.GroupServer)
+	grpEvt.Info.Sender = types.NewJID("88776655", types.HiddenUserServer)
+	grpEvt.Info.SenderAlt = types.NewJID("15557654321", types.DefaultUserServer)
+	grpEvt.Info.IsGroup = true
+
+	grpMsg, ok := DecodeMessage(nil, grpEvt)
+	if !ok {
+		t.Fatal("expected DecodeMessage to accept group message")
+	}
+	if grpMsg.SenderAlt != "15557654321@s.whatsapp.net" || grpMsg.ChatAlt != "" {
+		t.Fatalf("unexpected group alt JIDs: senderAlt=%q chatAlt=%q", grpMsg.SenderAlt, grpMsg.ChatAlt)
+	}
+}

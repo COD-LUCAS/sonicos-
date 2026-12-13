@@ -1,6 +1,8 @@
 package config
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -23,5 +25,74 @@ func TestNormalizePostgresURLSupabasePooler(t *testing.T) {
 	}
 	if strings.Contains(sessPooler, "default_query_exec_mode=simple_protocol") {
 		t.Fatalf("did not expect simple_protocol on port 5432 session pooler, got %s", sessPooler)
+	}
+}
+
+func TestLoadBotModeAndSudoNumbers(t *testing.T) {
+	t.Setenv("DATABASE_URL", "file:./data/test.db")
+
+	t.Setenv("BOT_MODE", "")
+	t.Setenv("BOT_SUDO", "+15550001111, 15550002222@s.whatsapp.net")
+	t.Setenv("SUDO_NUMBERS", "15550002222@s.whatsapp.net, 15550003333")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load default mode: %v", err)
+	}
+	if cfg.BotMode != "public" {
+		t.Fatalf("expected default BotMode public, got %q", cfg.BotMode)
+	}
+	if len(cfg.SudoNumbers) != 3 {
+		t.Fatalf("expected 3 merged SudoNumbers, got %v", cfg.SudoNumbers)
+	}
+
+	t.Setenv("BOT_MODE", "PRIVATE")
+	cfg, err = Load()
+	if err != nil {
+		t.Fatalf("Load private mode: %v", err)
+	}
+	if cfg.BotMode != "private" {
+		t.Fatalf("expected BotMode private, got %q", cfg.BotMode)
+	}
+
+	t.Setenv("BOT_MODE", "friends-only")
+	if _, err := Load(); err == nil {
+		t.Fatal("expected error for invalid BOT_MODE")
+	}
+}
+
+func TestLoadDotEnvDoesNotOverrideExistingEnv(t *testing.T) {
+	dir := t.TempDir()
+	envPath := filepath.Join(dir, ".env")
+	content := strings.Join([]string{
+		"# comment",
+		"BOT_OWNER=917736889417 # inline comment",
+		"export BOT_MODE='private'",
+		`BOT_SUDO="15550001111,15550002222"`,
+	}, "\n")
+	if err := os.WriteFile(envPath, []byte(content), 0o600); err != nil {
+		t.Fatalf("write .env: %v", err)
+	}
+
+	// Existing env var must take precedence over .env; missing ones should be populated.
+	t.Setenv("BOT_MODE", "public")
+	t.Setenv("BOT_OWNER", "")
+	_ = os.Unsetenv("BOT_OWNER")
+	_ = os.Unsetenv("BOT_SUDO")
+	t.Cleanup(func() {
+		_ = os.Unsetenv("BOT_OWNER")
+		_ = os.Unsetenv("BOT_SUDO")
+	})
+
+	loadDotEnv(envPath)
+
+	if got := os.Getenv("BOT_OWNER"); got != "917736889417" {
+		t.Fatalf("expected BOT_OWNER from .env, got %q", got)
+	}
+	if got := os.Getenv("BOT_MODE"); got != "public" {
+		t.Fatalf("expected existing BOT_MODE to win over .env, got %q", got)
+	}
+	if got := os.Getenv("BOT_SUDO"); got != "15550001111,15550002222" {
+		t.Fatalf("expected unquoted/stripped BOT_SUDO, got %q", got)
 	}
 }

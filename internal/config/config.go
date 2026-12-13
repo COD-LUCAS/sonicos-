@@ -1,12 +1,15 @@
 package config
 
 import (
+	"bufio"
 	"fmt"
 	"net/url"
 	"os"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 type Config struct {
@@ -27,9 +30,20 @@ type Config struct {
 	AutoApproveRequests bool
 	BlockedNumbers      []string
 	OwnerJIDs           []string
+	SudoNumbers         []string
+	BotMode             string
+	GeminiAPIKey        string
+	GroqAPIKey          string
+	ElevenLabsAPIKey    string
+	TTSProvider         string
+	TTSVoice            string
+	AIProvider          string
+	AIModel             string
 }
 
 func Load() (Config, error) {
+	loadDotEnv(".env")
+
 	rawPort := strings.TrimSpace(os.Getenv("PORT"))
 	port := rawPort
 	if port == "" {
@@ -60,10 +74,21 @@ func Load() (Config, error) {
 		dbURL = normalized
 	}
 
+	botMode := strings.ToLower(env("BOT_MODE", "public"))
+	if botMode != "public" && botMode != "private" {
+		return Config{}, fmt.Errorf("BOT_MODE must be public or private")
+	}
+
+	rawPrefix := env("BOT_PREFIX", "!")
+	prefix, validPrefix := parseBotPrefix(rawPrefix)
+	if !validPrefix {
+		return Config{}, fmt.Errorf("BOT_PREFIX must be 1-3 non-space characters or 'off'")
+	}
+
 	cfg := Config{
 		DatabaseDriver:      dbDriver,
 		DatabaseURL:         dbURL,
-		Prefix:              env("BOT_PREFIX", "!"),
+		Prefix:              prefix,
 		LogLevel:            strings.ToLower(env("LOG_LEVEL", "info")),
 		DashboardPassword:   strings.TrimSpace(os.Getenv("DASHBOARD_PASSWORD")),
 		Port:                port,
@@ -75,6 +100,15 @@ func Load() (Config, error) {
 		AutoApproveRequests: envBool("AUTO_APPROVE_REQUESTS", false),
 		BlockedNumbers:      splitCSV(os.Getenv("BLOCKED_NUMBERS")),
 		OwnerJIDs:           mergeCSV(splitCSV(os.Getenv("BOT_OWNER_JIDS")), splitCSV(os.Getenv("BOT_OWNER"))),
+		SudoNumbers:         mergeCSV(splitCSV(os.Getenv("BOT_SUDO")), splitCSV(os.Getenv("SUDO_NUMBERS"))),
+		BotMode:             botMode,
+		GeminiAPIKey:        strings.TrimSpace(os.Getenv("GEMINI_API_KEY")),
+		GroqAPIKey:          strings.TrimSpace(os.Getenv("GROQ_API_KEY")),
+		ElevenLabsAPIKey:    strings.TrimSpace(os.Getenv("ELEVENLABS_API_KEY")),
+		TTSProvider:         strings.ToLower(env("TTS_PROVIDER", "auto")),
+		TTSVoice:            strings.TrimSpace(os.Getenv("TTS_VOICE")),
+		AIProvider:          strings.ToLower(env("AI_PROVIDER", "auto")),
+		AIModel:             strings.TrimSpace(os.Getenv("AI_MODEL")),
 	}
 
 	cfg.CommandTimeout, err = envDuration("COMMAND_TIMEOUT", 300*time.Second)
@@ -94,9 +128,6 @@ func Load() (Config, error) {
 	}
 	if cfg.QueueSize < cfg.Workers {
 		return Config{}, fmt.Errorf("QUEUE_SIZE must be at least WORKERS")
-	}
-	if cfg.Prefix == "" {
-		return Config{}, fmt.Errorf("BOT_PREFIX cannot be empty")
 	}
 	if cfg.DatabaseDriver != "pgx" && cfg.DatabaseDriver != "sqlite3" {
 		return Config{}, fmt.Errorf("DATABASE_DRIVER must be pgx or sqlite3")
@@ -206,6 +237,25 @@ func isLocalHost(host string) bool {
 	return host == "localhost" || host == "127.0.0.1" || host == "::1" || host == "postgres" || host == "db"
 }
 
+func parseBotPrefix(raw string) (string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	switch strings.ToLower(trimmed) {
+	case "off", "none", "disable", "clear":
+		return "", true
+	case "":
+		return "", false
+	}
+	for _, r := range trimmed {
+		if unicode.IsSpace(r) {
+			return "", false
+		}
+	}
+	if utf8.RuneCountInString(trimmed) > 3 {
+		return "", false
+	}
+	return trimmed, true
+}
+
 func env(key, fallback string) string {
 	if value := strings.TrimSpace(os.Getenv(key)); value != "" {
 		return value
@@ -280,4 +330,50 @@ func splitCSV(raw string) []string {
 		}
 	}
 	return out
+}
+
+// loadDotEnv loads KEY=VALUE pairs from path into the process environment
+// without overwriting variables that are already set (e.g. Railway/Docker/shell).
+func loadDotEnv(path string) {
+	f, err := os.Open(path)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+
+	scanner := bufio.NewScanner(f)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if strings.HasPrefix(line, "export ") {
+			line = strings.TrimSpace(strings.TrimPrefix(line, "export "))
+		}
+		key, val, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		key = strings.TrimSpace(key)
+		if key == "" {
+			continue
+		}
+		if _, exists := os.LookupEnv(key); exists {
+			continue
+		}
+		val = parseDotEnvValue(strings.TrimSpace(val))
+		_ = os.Setenv(key, val)
+	}
+}
+
+func parseDotEnvValue(raw string) string {
+	if len(raw) >= 2 {
+		if (raw[0] == '"' && raw[len(raw)-1] == '"') || (raw[0] == '\'' && raw[len(raw)-1] == '\'') {
+			return raw[1 : len(raw)-1]
+		}
+	}
+	if idx := strings.Index(raw, " #"); idx >= 0 {
+		raw = strings.TrimSpace(raw[:idx])
+	}
+	return raw
 }

@@ -21,6 +21,7 @@ import (
 	"github.com/SafwanGanz/Sonicos/internal/commands"
 	"github.com/SafwanGanz/Sonicos/internal/functions/moderation"
 	"github.com/SafwanGanz/Sonicos/internal/functions/welcomecard"
+	"github.com/SafwanGanz/Sonicos/internal/owner"
 	"github.com/SafwanGanz/Sonicos/internal/shared"
 	"github.com/polymorfa/hypermeow"
 	"github.com/polymorfa/hypermeow/proto/waE2E"
@@ -87,9 +88,17 @@ func (s *Service) HandleGroupInfo(ctx context.Context, evt *events.GroupInfo) er
 	if s == nil || s.client == nil || s.store == nil || evt == nil || (len(evt.Join) == 0 && len(evt.Leave) == 0) {
 		return nil
 	}
+	if owner.IsPrivate() {
+		return nil
+	}
 
 	groupJID := evt.JID.String()
 	modStore, _ := s.store.(command.ModerationStore)
+	if modStore != nil {
+		if cfg, err := modStore.GetGroupConfig(ctx, groupJID); err == nil && !cfg.BotEnabled {
+			return nil
+		}
+	}
 	var groupInfo *types.GroupInfo
 	ensureGroupInfo := func() *types.GroupInfo {
 		if groupInfo == nil {

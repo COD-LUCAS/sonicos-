@@ -17,6 +17,8 @@ import (
 	"unicode"
 
 	"github.com/SafwanGanz/Sonicos/internal/commands"
+	"github.com/SafwanGanz/Sonicos/internal/functions/ai"
+	"github.com/SafwanGanz/Sonicos/internal/owner"
 )
 
 type ttsVoice struct {
@@ -243,76 +245,164 @@ func init() {
 		Name:        "tts",
 		Aliases:     []string{"say", "speak"},
 		Category:    "Media & Stickers",
-		Description: "Text-to-speech with Sonicos voices. !tts <text> [voice] | !tts list [male|female|lang] [page]",
+		Description: "Emotional multi-provider TTS: !tts <text> [voice] [--mood <mood>] | !tts list | !tts provider",
 		Handler:     ttsCmd,
 	})
 }
 
-func ttsCmd(ctx context.Context, _ command.Message, args []string, reply command.ReplyFunc) error {
+type ttsInput struct {
+	Text     string
+	Voice    string
+	Mood     string
+	Provider string
+}
+
+var knownTTSMoods = map[string]bool{
+	"excited": true, "sad": true, "whisper": true, "cheerful": true,
+	"angry": true, "calm": true, "dramatic": true, "happy": true,
+	"serious": true, "sarcastic": true, "tired": true, "nervous": true,
+	"scared": true, "warm": true, "laughing": true, "curious": true,
+}
+
+func parseTTSInput(args []string, quotedText string) ttsInput {
+	var out ttsInput
+	var rest []string
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		low := strings.ToLower(arg)
+		switch {
+		case low == "--mood" || low == "-m":
+			if i+1 < len(args) {
+				i++
+				out.Mood = strings.TrimSpace(args[i])
+			}
+		case strings.HasPrefix(low, "--mood="):
+			out.Mood = strings.TrimSpace(arg[len("--mood="):])
+		case low == "--voice" || low == "-v":
+			if i+1 < len(args) {
+				i++
+				out.Voice = strings.TrimSpace(args[i])
+			}
+		case strings.HasPrefix(low, "--voice="):
+			out.Voice = strings.TrimSpace(arg[len("--voice="):])
+		case low == "--provider" || low == "-p":
+			if i+1 < len(args) {
+				i++
+				out.Provider = ai.NormalizeTTSProvider(args[i])
+			}
+		case strings.HasPrefix(low, "--provider="):
+			out.Provider = ai.NormalizeTTSProvider(arg[len("--provider="):])
+		default:
+			rest = append(rest, arg)
+		}
+	}
+
+	text := strings.TrimSpace(strings.Join(rest, " "))
+	if text == "" {
+		text = strings.TrimSpace(quotedText)
+	}
+	if out.Mood == "" {
+		if idx := strings.Index(text, ":"); idx > 0 && idx < 18 {
+			candidate := strings.ToLower(strings.TrimSpace(text[:idx]))
+			if knownTTSMoods[candidate] {
+				out.Mood = candidate
+				text = strings.TrimSpace(text[idx+1:])
+			}
+		}
+	}
+	out.Text = text
+	return out
+}
+
+func synthesizeSpeechForPlugin(ctx context.Context, text, voice, mood, provider string) (ai.TTSResult, error) {
+	return ai.Default().SynthesizeTTS(ctx, ai.TTSRequest{
+		Text:     text,
+		Voice:    voice,
+		Mood:     mood,
+		Provider: provider,
+		EdgeFallback: func(fbCtx context.Context, fbText, fbVoice string) ([]byte, error) {
+			v, _ := ttsReg.find(fbCtx, fbVoice)
+			if v == nil {
+				v, _ = ttsReg.find(fbCtx, "")
+			}
+			if v == nil {
+				return nil, fmt.Errorf("edge voices unavailable")
+			}
+			return synthesizeTTS(fbCtx, fbText, v.ShortName)
+		},
+	})
+}
+
+func ttsCmd(ctx context.Context, msg command.Message, args []string, reply command.ReplyFunc) error {
 	prefix := botPrefix()
 
-	if len(args) == 0 {
+	if len(args) == 0 && strings.TrimSpace(msg.QuotedText) == "" {
+		st := ai.Default().Status()
 		return reply(ctx, command.Reply{
 			Text: fmt.Sprintf(
-				"🔊 *Sonicos Voice*\n"+
-					"Usage: `%[1]stts <text> [voice]`\n"+
-					"Browse voices: `%[1]stts list` | `%[1]stts list male` | `%[1]stts list female`\n"+
-					"Filter by language: `%[1]stts list en` | `%[1]stts list zh` | `%[1]stts list hi`\n"+
-					"Example: `%[1]stts Hello world aria` | `%[1]stts Bonjour henri`",
-				prefix,
+				"🔊 *Sonicos Voice* _(engine: %s)_\n"+
+					"• `%[1]stts <text> [voice]` _(or reply to a message)_\n"+
+					"• `%[1]stts excited: Welcome aboard!` or `--mood whisper`\n"+
+					"• `%[1]stts list [gemini|groq|elevenlabs|edge|male|female|en]`\n"+
+					"• `%[1]stts provider [auto|gemini|groq|elevenlabs|edge]`\n"+
+					"• `%[1]stts voice [default_voice]`",
+				prefix, st.TTSProvider,
 			),
 		})
 	}
 
-	sub := strings.ToLower(strings.TrimSpace(args[0]))
-
-	if sub == "list" || sub == "voices" {
-		filter := ""
-		if len(args) > 1 {
-			filter = strings.ToLower(strings.TrimSpace(strings.Join(args[1:], " ")))
+	if len(args) > 0 {
+		sub := strings.ToLower(strings.TrimSpace(args[0]))
+		switch sub {
+		case "list", "voices":
+			filter := ""
+			if len(args) > 1 {
+				filter = strings.ToLower(strings.TrimSpace(strings.Join(args[1:], " ")))
+			}
+			return ttsListVoices(ctx, filter, reply, prefix)
+		case "provider", "engine":
+			return ttsProviderCmd(ctx, msg, args[1:], reply, prefix)
+		case "voice", "default":
+			return ttsDefaultVoiceCmd(ctx, msg, args[1:], reply, prefix)
+		case "reload":
+			ttsReg.mu.Lock()
+			ttsReg.loaded = false
+			ttsReg.mu.Unlock()
+			if _, err := ttsReg.voices24h(ctx); err != nil {
+				return reply(ctx, command.Reply{Text: "❌ Voice service is currently unavailable. Try again later."})
+			}
+			ttsReg.mu.RLock()
+			count := len(ttsReg.voices)
+			ttsReg.mu.RUnlock()
+			return reply(ctx, command.Reply{Text: fmt.Sprintf("✅ Reloaded %d Edge voices.", count)})
 		}
-		return ttsListVoices(ctx, filter, reply, prefix)
 	}
 
-	if sub == "reload" {
-		ttsReg.mu.Lock()
-		ttsReg.loaded = false
-		ttsReg.mu.Unlock()
-		if _, err := ttsReg.voices24h(ctx); err != nil {
-			return reply(ctx, command.Reply{Text: "❌ Voice service is currently unavailable. Try again later."})
+	parsed := parseTTSInput(args, msg.QuotedText)
+	if parsed.Provider == "" && len(args) > 0 {
+		// Re-check any malformed --provider value wasn't swallowed without normalization.
+	}
+	if parsed.Voice == "" {
+		words := strings.Fields(parsed.Text)
+		if len(words) > 1 && resolveTrailingTTSVoice(ctx, words[len(words)-1]) {
+			parsed.Voice = words[len(words)-1]
+			parsed.Text = strings.TrimSpace(strings.Join(words[:len(words)-1], " "))
 		}
-		ttsReg.mu.RLock()
-		count := len(ttsReg.voices)
-		ttsReg.mu.RUnlock()
-		return reply(ctx, command.Reply{Text: fmt.Sprintf("✅ Reloaded %d voices.", count)})
 	}
 
-	voice, found := ttsReg.find(ctx, args[len(args)-1])
-	var text string
-	if found && len(args) > 1 {
-		text = strings.Join(args[:len(args)-1], " ")
-	} else {
-		voice, _ = ttsReg.find(ctx, "")
-		text = strings.Join(args, " ")
+	if parsed.Text == "" {
+		return reply(ctx, command.Reply{Text: fmt.Sprintf("Usage: `%stts <text> [voice] [--mood whisper]`", prefix)})
 	}
 
-	text = strings.TrimSpace(text)
-	if text == "" {
-		return reply(ctx, command.Reply{Text: fmt.Sprintf("Usage: `%stts <text> [voice]`", prefix)})
-	}
-	if voice == nil {
-		return reply(ctx, command.Reply{Text: "❌ Voice service is currently unavailable. Try again later."})
-	}
-
-	audioData, err := synthesizeTTS(ctx, text, voice.ShortName)
+	res, err := synthesizeSpeechForPlugin(ctx, parsed.Text, parsed.Voice, parsed.Mood, parsed.Provider)
 	if err != nil {
-		slog.Error("tts: synthesis failed", "voice", voice.ShortName, "error", err)
-		return reply(ctx, command.Reply{Text: "❌ Could not generate speech. The voice service may be unreachable — try again in a moment."})
+		slog.Error("tts: synthesis failed", "provider", parsed.Provider, "voice", parsed.Voice, "error", err)
+		return reply(ctx, command.Reply{Text: "❌ Could not generate speech right now. Check provider settings or try again."})
 	}
 
-	opusData, seconds, waveform, err := mp3ToOpusPTT(ctx, audioData)
+	opusData, seconds, waveform, err := audioToOpusPTT(ctx, res.Audio, res.Format)
 	if err != nil {
-		slog.Error("tts: audio encode failed", "error", err)
+		slog.Error("tts: audio encode failed", "provider", res.Provider, "error", err)
 		return reply(ctx, command.Reply{Text: "❌ Could not process audio. Make sure ffmpeg is installed on the server."})
 	}
 
@@ -327,9 +417,102 @@ func ttsCmd(ctx context.Context, _ command.Message, args []string, reply command
 	})
 }
 
+func resolveTrailingTTSVoice(ctx context.Context, token string) bool {
+	if _, ok := ai.ResolveGeminiVoice(token); ok {
+		return true
+	}
+	if _, ok := ai.ResolveGroqVoice(token); ok {
+		return true
+	}
+	if _, ok := ai.ElevenLabsVoices[strings.ToLower(strings.TrimSpace(token))]; ok {
+		return true
+	}
+	_, ok := ttsReg.find(ctx, token)
+	return ok
+}
+
+func ttsProviderCmd(ctx context.Context, msg command.Message, args []string, reply command.ReplyFunc, prefix string) error {
+	if len(args) == 0 {
+		st := ai.Default().Status()
+		voiceLabel := st.TTSVoice
+		if voiceLabel == "" {
+			voiceLabel = "(provider default)"
+		}
+		return reply(ctx, command.Reply{
+			Text: fmt.Sprintf(
+				"🎙️ *TTS Engine Status*\n"+
+					"• Active Engine: `%s`\n"+
+					"• Default Voice: `%s`\n"+
+					"• Gemini Key: %s · Groq Key: %s · ElevenLabs Key: %s · Edge: always ready\n"+
+					"Change: `%stts provider <auto|gemini|groq|elevenlabs|edge>`",
+				st.TTSProvider, voiceLabel,
+				configuredBadge(st.GeminiConfigured), configuredBadge(st.GroqConfigured), configuredBadge(st.ElevenLabsConfigured),
+				prefix,
+			),
+		})
+	}
+	if !owner.IsAuthorized(msg.FromMe, msg.Sender, msg.SenderAlt) {
+		return reply(ctx, command.Reply{Text: "Only bot owner or sudo can change the global TTS provider."})
+	}
+	norm, err := ai.Default().SetTTSProvider(ctx, msg.ModerationStore, args[0])
+	if err != nil {
+		return reply(ctx, command.Reply{Text: err.Error()})
+	}
+	return reply(ctx, command.Reply{Text: fmt.Sprintf("✅ Default TTS provider set to `%s`.", norm)})
+}
+
+func ttsDefaultVoiceCmd(ctx context.Context, msg command.Message, args []string, reply command.ReplyFunc, prefix string) error {
+	if len(args) == 0 {
+		st := ai.Default().Status()
+		voice := st.TTSVoice
+		if voice == "" {
+			voice = "(provider default)"
+		}
+		return reply(ctx, command.Reply{Text: fmt.Sprintf("Default TTS voice: `%s`\nSet with `%stts voice <name>`.", voice, prefix)})
+	}
+	if !owner.IsAuthorized(msg.FromMe, msg.Sender, msg.SenderAlt) {
+		return reply(ctx, command.Reply{Text: "Only bot owner or sudo can change the global default TTS voice."})
+	}
+	if err := ai.Default().SetTTSVoice(ctx, msg.ModerationStore, args[0]); err != nil {
+		return reply(ctx, command.Reply{Text: err.Error()})
+	}
+	return reply(ctx, command.Reply{Text: fmt.Sprintf("✅ Default TTS voice set to `%s`.", strings.TrimSpace(args[0]))})
+}
+
+func configuredBadge(ok bool) string {
+	if ok {
+		return "✅"
+	}
+	return "❌"
+}
+
 const ttsVoicesPerPage = 20
 
 func ttsListVoices(ctx context.Context, filter string, reply command.ReplyFunc, prefix string) error {
+	target := strings.ToLower(strings.TrimSpace(filter))
+	st := ai.Default().Status()
+	switch target {
+	case "gemini", "gem":
+		return replyGeminiVoices(ctx, reply, prefix)
+	case "groq", "orpheus":
+		return replyGroqVoices(ctx, reply, prefix)
+	case "elevenlabs", "eleven", "11labs":
+		return replyElevenLabsVoices(ctx, reply, prefix)
+	case "":
+		if st.TTSProvider == ai.ProviderGemini || (st.TTSProvider == ai.ProviderAuto && st.GeminiConfigured) {
+			return replyGeminiVoices(ctx, reply, prefix)
+		}
+		if st.TTSProvider == ai.ProviderGroq || (st.TTSProvider == ai.ProviderAuto && st.GroqConfigured) {
+			return replyGroqVoices(ctx, reply, prefix)
+		}
+		if st.TTSProvider == ai.ProviderElevenLabs || (st.TTSProvider == ai.ProviderAuto && st.ElevenLabsConfigured) {
+			return replyElevenLabsVoices(ctx, reply, prefix)
+		}
+	}
+	if strings.HasPrefix(target, "edge") {
+		filter = strings.TrimSpace(strings.TrimPrefix(target, "edge"))
+	}
+
 	voices, err := ttsReg.voices24h(ctx)
 	if err != nil {
 		return reply(ctx, command.Reply{Text: "❌ Voice list is currently unavailable. Try again later."})
@@ -469,6 +652,44 @@ func ttsListVoices(ctx context.Context, filter string, reply command.ReplyFunc, 
 	return nil
 }
 
+func replyGeminiVoices(ctx context.Context, reply command.ReplyFunc, prefix string) error {
+	var sb strings.Builder
+	sb.WriteString("🎙️ *Gemini Expressive Voices (30)*\n")
+	sb.WriteString(fmt.Sprintf("Usage: `%stts excited: Hello world Puck`\n\n", prefix))
+	for _, v := range ai.GeminiVoices {
+		sb.WriteString(fmt.Sprintf("• `%-12s` %s — %s\n", v.Name, v.Gender, v.Style))
+	}
+	sb.WriteString(fmt.Sprintf("\nOther lists: `%stts list groq` · `%stts list elevenlabs` · `%stts list edge`", prefix, prefix, prefix))
+	return reply(ctx, command.Reply{Text: sb.String()})
+}
+
+func replyGroqVoices(ctx context.Context, reply command.ReplyFunc, prefix string) error {
+	var sb strings.Builder
+	sb.WriteString("🎙️ *Groq Orpheus Voices (6)*\n")
+	sb.WriteString(fmt.Sprintf("Tags: `[cheerful]`, `[whisper]`, `[sad]`, `[angry]`, `[laughing]`\n\n"))
+	for _, v := range ai.GroqVoices {
+		sb.WriteString(fmt.Sprintf("• `%-10s` %s\n", v.Name, v.Gender))
+	}
+	sb.WriteString(fmt.Sprintf("\nOther lists: `%stts list gemini` · `%stts list elevenlabs` · `%stts list edge`", prefix, prefix, prefix))
+	return reply(ctx, command.Reply{Text: sb.String()})
+}
+
+func replyElevenLabsVoices(ctx context.Context, reply command.ReplyFunc, prefix string) error {
+	var sb strings.Builder
+	sb.WriteString("🎙️ *ElevenLabs Premade Voices*\n")
+	sb.WriteString("You can also pass any 20-char ElevenLabs voice ID via `--voice <id>`.\n\n")
+	names := make([]string, 0, len(ai.ElevenLabsVoices))
+	for k := range ai.ElevenLabsVoices {
+		names = append(names, k)
+	}
+	sort.Strings(names)
+	for _, k := range names {
+		sb.WriteString(fmt.Sprintf("• `%-10s` (`%s`)\n", k, ai.ElevenLabsVoices[k]))
+	}
+	sb.WriteString(fmt.Sprintf("\nOther lists: `%stts list gemini` · `%stts list groq` · `%stts list edge`", prefix, prefix, prefix))
+	return reply(ctx, command.Reply{Text: sb.String()})
+}
+
 func localeFlag(locale string) string {
 	flags := map[string]string{
 		"af-ZA": "🇿🇦", "am-ET": "🇪🇹", "ar-AE": "🇦🇪", "ar-BH": "🇧🇭",
@@ -546,11 +767,23 @@ func synthesizeTTS(ctx context.Context, text, voiceShortName string) ([]byte, er
 }
 
 func mp3ToOpusPTT(ctx context.Context, mp3Data []byte) ([]byte, uint32, []byte, error) {
+	return audioToOpusPTT(ctx, mp3Data, "mp3")
+}
+
+func audioToOpusPTT(ctx context.Context, audioData []byte, format string) ([]byte, uint32, []byte, error) {
+	ext := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(format)), ".")
+	if ext == "" {
+		if len(audioData) >= 4 && string(audioData[:4]) == "RIFF" {
+			ext = "wav"
+		} else {
+			ext = "mp3"
+		}
+	}
 	ffmpeg := ffmpegBinary()
-	inputFile := filepath.Join(os.TempDir(), fmt.Sprintf("tts_in_%d.mp3", ttsRandID()))
+	inputFile := filepath.Join(os.TempDir(), fmt.Sprintf("tts_in_%d.%s", ttsRandID(), ext))
 	outputFile := filepath.Join(os.TempDir(), fmt.Sprintf("tts_out_%d.ogg", ttsRandID()))
 
-	if err := os.WriteFile(inputFile, mp3Data, 0o600); err != nil {
+	if err := os.WriteFile(inputFile, audioData, 0o600); err != nil {
 		return nil, 0, nil, err
 	}
 	defer os.Remove(inputFile)

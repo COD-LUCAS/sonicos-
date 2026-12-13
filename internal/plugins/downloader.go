@@ -19,8 +19,15 @@ func init() {
 		Name:        "dl",
 		Aliases:     []string{"download"},
 		Category:    "Media",
-		Description: "Download videos, music, images, posts, and IG stories. Usage: !dl <url> [audio|video|720p|480p|360p]",
+		Description: "Download URLs or search YouTube via Poll: !dl <url|query> [audio|video|720p|480p|360p]",
 		Handler:     downloadHandler,
+	})
+	command.Register(command.Command{
+		Name:        "play",
+		Aliases:     []string{"song", "music"},
+		Category:    "Media",
+		Description: "Search and download top matching song/audio as MP3 (or Tape Deck): !play <query> | !play tape [1:15] <query>",
+		Handler:     playHandler,
 	})
 	command.RegisterPollHandler(handleDownloadPollVote)
 }
@@ -51,10 +58,51 @@ func parseDownloadArgs(args []string) (rawURL string, preset string) {
 	return rawURL, preset
 }
 
+func parseDownloadQueryOrURL(args []string) (rawURL, query, preset string) {
+	var parts []string
+	for _, arg := range args {
+		tok := strings.TrimSpace(arg)
+		if tok == "" {
+			continue
+		}
+		if _, isPreset := presetToOption(tok); isPreset && preset == "" {
+			preset = strings.ToLower(tok)
+			continue
+		}
+		parts = append(parts, tok)
+	}
+	if len(parts) == 0 {
+		return "", "", preset
+	}
+	if len(parts) == 1 && looksLikeMediaURL(parts[0]) {
+		return parts[0], "", preset
+	}
+	return "", strings.Join(parts, " "), preset
+}
+
+func looksLikeMediaURL(tok string) bool {
+	low := strings.ToLower(strings.TrimSpace(tok))
+	if strings.HasPrefix(low, "http://") || strings.HasPrefix(low, "https://") {
+		return true
+	}
+	if strings.ContainsAny(low, " \t\n") {
+		return false
+	}
+	hostPart := low
+	if idx := strings.IndexByte(low, '/'); idx >= 0 {
+		hostPart = low[:idx]
+	}
+	return strings.Contains(hostPart, ".") && !strings.HasSuffix(hostPart, ".")
+}
+
 func downloadHandler(ctx context.Context, message command.Message, args []string, reply command.ReplyFunc) error {
-	rawURL, preset := parseDownloadArgs(args)
-	if rawURL == "" {
-		return reply(ctx, command.Reply{Text: "Usage: !dl <url> [audio|video|720p|480p|360p]\nSupports videos, music, image posts, carousels, and stories."})
+	rawURL, query, preset := parseDownloadQueryOrURL(args)
+	if rawURL == "" && query == "" {
+		return reply(ctx, command.Reply{Text: "Usage: `!dl <url or search query> [audio|video|720p|480p|360p]`\nSupports videos, music, image posts, carousels, stories, and YouTube search."})
+	}
+
+	if query != "" {
+		return searchAndSendPoll(ctx, message, query, preset, reply)
 	}
 
 	safeURL, err := validateMediaURL(ctx, rawURL)
@@ -62,6 +110,62 @@ func downloadHandler(ctx context.Context, message command.Message, args []string
 		return reply(ctx, command.Reply{Text: fmt.Sprintf("Invalid URL: %v", err)})
 	}
 	return downloadValidatedURL(ctx, message, safeURL, preset, reply)
+}
+
+func playHandler(ctx context.Context, message command.Message, args []string, reply command.ReplyFunc) error {
+	if len(args) > 0 && (strings.EqualFold(args[0], "tape") || strings.EqualFold(args[0], "deck")) {
+		return playTapeHandler(ctx, message, args[1:], reply)
+	}
+	query := strings.TrimSpace(strings.Join(args, " "))
+	if query == "" {
+		query = strings.TrimSpace(message.QuotedText)
+	}
+	if query == "" {
+		return reply(ctx, command.Reply{Text: fmt.Sprintf("Usage: `%splay <song name or lyrics>` or `%splay tape <song name>`", botPrefix(), botPrefix())})
+	}
+	if looksLikeMediaURL(query) {
+		safeURL, err := validateMediaURL(ctx, query)
+		if err != nil {
+			return reply(ctx, command.Reply{Text: fmt.Sprintf("Invalid URL: %v", err)})
+		}
+		return downloadValidatedURL(ctx, message, safeURL, "audio", reply)
+	}
+	results, err := searchYouTube(ctx, query, 3)
+	if err != nil {
+		return replyDownloadError(ctx, "ytsearch:"+query, err, reply)
+	}
+	return downloadValidatedURL(ctx, message, results[0].URL, "audio", reply)
+}
+
+func searchAndSendPoll(ctx context.Context, message command.Message, query, preset string, reply command.ReplyFunc) error {
+	results, err := searchYouTube(ctx, query, 5)
+	if err != nil {
+		return replyDownloadError(ctx, "ytsearch:"+query, err, reply)
+	}
+	options := buildSearchPollOptions(results, preset)
+	labels := make([]string, len(options))
+	for i, opt := range options {
+		labels[i] = opt.Label
+	}
+	session := &dlPollSession{
+		Chat:      message.Chat,
+		Requester: message.Sender,
+		FromMe:    message.FromMe,
+		URL:       "ytsearch:" + query,
+		Title:     query,
+		Options:   options,
+	}
+	pollTitle := fmt.Sprintf("🔎 Select result for %q", truncateRunes(query, 64))
+	return reply(ctx, command.Reply{
+		Poll: &command.PollReply{
+			Name:            pollTitle,
+			Options:         labels,
+			SelectableCount: 1,
+			OnSent: func(pollID string) {
+				dlPollStore.Put(pollID, session)
+			},
+		},
+	})
 }
 
 func downloadValidatedURL(ctx context.Context, message command.Message, safeURL, preset string, reply command.ReplyFunc) error {
@@ -213,12 +317,24 @@ func handleDownloadPollVote(ctx context.Context, msg command.Message, reply comm
 		if rerr := reply(ctx, command.Reply{RevokeMessageID: msg.PollVote.PollMessageID}); rerr != nil {
 			slog.Debug("revoke download poll menu failed", "poll_id", msg.PollVote.PollMessageID, "error", rerr)
 		}
+		if opt.Kind == "search" && opt.Preset == "" {
+			return
+		}
 		if serr := reply(ctx, command.Reply{
 			Text: fmt.Sprintf("⏳ Downloading *%s*\n%s...", sess.Title, opt.Label),
 		}); serr != nil {
 			slog.Debug("downloading status reply failed", "poll_id", msg.PollVote.PollMessageID, "error", serr)
 		}
 	}()
+
+	if opt.Kind == "search" {
+		uiWG.Wait()
+		safeURL, err := validateMediaURL(ctx, opt.SearchURL)
+		if err != nil {
+			return replyDownloadError(ctx, opt.SearchURL, err, reply)
+		}
+		return downloadValidatedURL(ctx, msg, safeURL, opt.Preset, reply)
+	}
 
 	if opt.Kind == "gallery" {
 		files, cleanup, err := downloadGalleryRange(ctx, sess.URL, opt.GalleryRange)
@@ -228,16 +344,7 @@ func handleDownloadPollVote(ctx context.Context, msg command.Message, reply comm
 		}
 		defer cleanup()
 
-		for i, mf := range files {
-			caption := fmt.Sprintf("%s\n%s · via Sonicos", sess.Title, opt.Label)
-			if len(files) > 1 {
-				caption = fmt.Sprintf("%s\nSlide %d/%d · via Sonicos", sess.Title, i+1, len(files))
-			}
-			if err := sendGalleryFile(ctx, mf, sess.Title, caption, reply); err != nil {
-				return err
-			}
-		}
-		return nil
+		return sendGalleryBatch(ctx, sess.Title, opt.Label, files, reply)
 	}
 
 	mf, err := downloadOption(ctx, sess.URL, opt)
@@ -249,6 +356,75 @@ func handleDownloadPollVote(ctx context.Context, msg command.Message, reply comm
 
 	caption := fmt.Sprintf("%s\n%s · via Sonicos", sess.Title, opt.Label)
 	return sendMediaReply(ctx, mf, opt.Kind, sess.Title, caption, reply)
+}
+
+func sendGalleryBatch(ctx context.Context, title, label string, files []*mediaFile, reply command.ReplyFunc) error {
+	if len(files) == 0 {
+		return nil
+	}
+	if len(files) == 1 {
+		caption := fmt.Sprintf("%s\n%s · via Sonicos", title, label)
+		if label == "" {
+			caption = fmt.Sprintf("%s\n📥 via Sonicos", title)
+		}
+		return sendGalleryFile(ctx, files[0], title, caption, reply)
+	}
+
+	var inlineItems []command.AlbumItem
+	var oversized []*mediaFile
+	for _, mf := range files {
+		isVid := mf.Info.HasVideo || strings.HasPrefix(strings.ToLower(mf.MimeType), "video/")
+		if isVid {
+			if mf.Size > maxInlineMediaSize {
+				oversized = append(oversized, mf)
+				continue
+			}
+			inlineItems = append(inlineItems, command.AlbumItem{
+				Kind:     command.MediaVideo,
+				Data:     mf.Data,
+				FilePath: mf.Path,
+				Seconds:  uint32(mf.Info.Duration + 0.5),
+				Width:    uint32(mf.Info.Width),
+				Height:   uint32(mf.Info.Height),
+			})
+		} else {
+			if mf.Size > maxInlineImageSize {
+				oversized = append(oversized, mf)
+				continue
+			}
+			inlineItems = append(inlineItems, command.AlbumItem{
+				Kind:     command.MediaImage,
+				Data:     mf.Data,
+				FilePath: mf.Path,
+				MIMEType: mf.MimeType,
+			})
+		}
+	}
+
+	if len(inlineItems) >= 2 {
+		capText := fmt.Sprintf("%s\n%d slides · via Sonicos", title, len(inlineItems))
+		inlineItems[0].Caption = capText
+		if err := reply(ctx, command.Reply{Album: &command.AlbumReply{Items: inlineItems}}); err != nil {
+			return err
+		}
+	} else if len(inlineItems) == 1 {
+		// Fall back to sending that single eligible file cleanly.
+		for _, mf := range files {
+			if mf.Size <= maxInlineImageSize || (mf.Info.HasVideo && mf.Size <= maxInlineMediaSize) {
+				if err := sendGalleryFile(ctx, mf, title, fmt.Sprintf("%s\n📥 via Sonicos", title), reply); err != nil {
+					return err
+				}
+				break
+			}
+		}
+	}
+
+	for _, mf := range oversized {
+		if err := sendGalleryFile(ctx, mf, title, fmt.Sprintf("%s\n📥 via Sonicos", title), reply); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func sendMediaReply(ctx context.Context, mf *mediaFile, kind, title, caption string, reply command.ReplyFunc) error {
