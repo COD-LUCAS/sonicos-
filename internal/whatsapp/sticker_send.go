@@ -499,6 +499,12 @@ func buildVideoMessage(video command.VideoReply, upload whatsmeow.UploadResponse
 	if source != nil {
 		contextInfo = quotedContext(source)
 	}
+	if len(video.Mentions) > 0 {
+		if contextInfo == nil {
+			contextInfo = &waE2E.ContextInfo{}
+		}
+		contextInfo.MentionedJID = video.Mentions
+	}
 	sec := video.Seconds
 	if sec < 1 {
 		sec = 1

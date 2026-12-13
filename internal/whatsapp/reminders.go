@@ -98,8 +98,9 @@ func (b *Bot) sendReminderMedia(ctx context.Context, chatJID types.JID, caption 
 		}, nil)
 	case command.MediaVideo:
 		msg, err = b.encodeVideoReply(sendCtx, command.VideoReply{
-			Data:    staged.Data,
-			Caption: caption,
+			Data:     staged.Data,
+			Caption:  caption,
+			Mentions: mentions,
 		}, nil)
 	case command.MediaAudio:
 		_, _ = b.client.SendMessage(sendCtx, chatJID, &waE2E.Message{

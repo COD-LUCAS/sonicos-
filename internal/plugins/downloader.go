@@ -26,7 +26,7 @@ func init() {
 		Name:        "play",
 		Aliases:     []string{"song", "music"},
 		Category:    "Media",
-		Description: "Search and download top matching song/audio as MP3 (or Tape Deck): !play <query> | !play tape [1:15] <query>",
+		Description: "Search and download top matching song/audio as MP3: !play <query>",
 		Handler:     playHandler,
 	})
 	command.RegisterPollHandler(handleDownloadPollVote)
@@ -113,15 +113,12 @@ func downloadHandler(ctx context.Context, message command.Message, args []string
 }
 
 func playHandler(ctx context.Context, message command.Message, args []string, reply command.ReplyFunc) error {
-	if len(args) > 0 && (strings.EqualFold(args[0], "tape") || strings.EqualFold(args[0], "deck")) {
-		return playTapeHandler(ctx, message, args[1:], reply)
-	}
 	query := strings.TrimSpace(strings.Join(args, " "))
 	if query == "" {
 		query = strings.TrimSpace(message.QuotedText)
 	}
 	if query == "" {
-		return reply(ctx, command.Reply{Text: fmt.Sprintf("Usage: `%splay <song name or lyrics>` or `%splay tape <song name>`", botPrefix(), botPrefix())})
+		return reply(ctx, command.Reply{Text: fmt.Sprintf("Usage: `%splay <song name or lyrics>`", botPrefix())})
 	}
 	if looksLikeMediaURL(query) {
 		safeURL, err := validateMediaURL(ctx, query)

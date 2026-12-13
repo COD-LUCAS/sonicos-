@@ -19,7 +19,7 @@ func init() {
 		Name:        "tape",
 		Aliases:     []string{"deck", "tapedeck", "cassette"},
 		Category:    "Media & Stickers",
-		Description: "Convert quoted audio, voice, video, sound sticker, link, or text into a Hi-Res Tape Deck card: !tape [1:15] [--theme=obsidian|steel|crimson|lime|amber]",
+		Description: "Play a song in a Tape Deck or convert a replied audio/video/link/text into a Tape Deck: !tape <song name|url> | reply with !tape [1:15] [--theme=obsidian|steel|crimson|lime|amber]",
 		Handler:     tapeHandler,
 	})
 }
@@ -182,7 +182,6 @@ func deliverURLAsTapeDeck(
 	ctx context.Context,
 	rawURL string,
 	opts parsedTapeArgs,
-	alsoSendFull bool,
 	fallbackTitle string,
 	fallbackArtist string,
 	reply command.ReplyFunc,
@@ -242,10 +241,6 @@ func deliverURLAsTapeDeck(
 	})
 	if derr != nil {
 		slog.Warn("tapedeck build failed", "url", safeURL, "error", derr)
-		if alsoSendFull {
-			caption := fmt.Sprintf("%s\n🎵 Audio · via Sonicos (Tape Deck fallback)", title)
-			return sendMediaReply(ctx, mf, "audio", title, caption, reply)
-		}
 		return reply(ctx, command.Reply{Text: "Could not encode that audio into a Tape Deck card."})
 	}
 
@@ -266,42 +261,9 @@ func deliverURLAsTapeDeck(
 	})
 	if cardErr != nil {
 		slog.Warn("tapedeck send failed", "url", safeURL, "error", cardErr)
-		if !alsoSendFull {
-			return reply(ctx, command.Reply{Text: "Could not send Tape Deck card right now."})
-		}
-	}
-
-	if alsoSendFull {
-		caption := fmt.Sprintf("%s\n%s · via Sonicos", title, audioOpt.Label)
-		return sendMediaReply(ctx, mf, "audio", title, caption, reply)
+		return reply(ctx, command.Reply{Text: "Could not send Tape Deck card right now."})
 	}
 	return nil
-}
-
-func playTapeHandler(ctx context.Context, message command.Message, args []string, reply command.ReplyFunc) error {
-	opts := parseTapeArgs(args, false)
-	query := strings.TrimSpace(opts.Query)
-	if query == "" {
-		query = strings.TrimSpace(message.QuotedText)
-	}
-	if query == "" {
-		prefix := botPrefix()
-		return reply(ctx, command.Reply{
-			Text: fmt.Sprintf("Usage: `%splay tape [1:15] [--theme=%s] <song name or URL>`", prefix, strings.Join(tapedeck.ThemeNames(), "|")),
-		})
-	}
-	if opts.URL != "" || looksLikeMediaURL(query) {
-		target := query
-		if opts.URL != "" {
-			target = opts.URL
-		}
-		return deliverURLAsTapeDeck(ctx, target, opts, true, "", "", reply)
-	}
-	results, err := searchYouTube(ctx, query, 3)
-	if err != nil {
-		return replyDownloadError(ctx, "ytsearch:"+query, err, reply)
-	}
-	return deliverURLAsTapeDeck(ctx, results[0].URL, opts, true, results[0].Title, results[0].Channel, reply)
 }
 
 func attachmentExt(att command.Attachment) string {
@@ -325,7 +287,6 @@ func attachmentExt(att command.Attachment) string {
 }
 
 func tapeHandler(ctx context.Context, msg command.Message, args []string, reply command.ReplyFunc) error {
-	opts := parseTapeArgs(args, true)
 	prefix := botPrefix()
 
 	src := msg.StickerAudioSource
@@ -337,6 +298,7 @@ func tapeHandler(ctx context.Context, msg command.Message, args []string, reply 
 	}
 
 	if src != nil {
+		opts := parseTapeArgs(args, true)
 		att, err := src.Download(ctx)
 		if err != nil {
 			slog.Error("tape: download quoted media failed", "error", err)
@@ -392,15 +354,32 @@ func tapeHandler(ctx context.Context, msg command.Message, args []string, reply 
 		return reply(ctx, command.Reply{Text: "Couldn't load that view-once media to build a Tape Deck."})
 	}
 
+	opts := parseTapeArgs(args, false)
+	if strings.TrimSpace(msg.QuotedText) != "" && len(args) > 0 {
+		quotedOpts := parseTapeArgs(args, true)
+		if quotedOpts.Query == "" {
+			opts = quotedOpts
+		}
+	}
+
 	// URL in args or quoted text.
 	targetURL := opts.URL
-	if targetURL == "" && msg.QuotedText != "" {
+	if targetURL == "" && opts.Query == "" && msg.QuotedText != "" {
 		if m := urlInText.FindString(msg.QuotedText); m != "" {
 			targetURL = m
 		}
 	}
 	if targetURL != "" {
-		return deliverURLAsTapeDeck(ctx, targetURL, opts, false, "", "", reply)
+		return deliverURLAsTapeDeck(ctx, targetURL, opts, "", "", reply)
+	}
+
+	// Explicit song query: !tape <song name>
+	if opts.Query != "" {
+		results, err := searchYouTube(ctx, opts.Query, 3)
+		if err != nil {
+			return replyDownloadError(ctx, "ytsearch:"+opts.Query, err, reply)
+		}
+		return deliverURLAsTapeDeck(ctx, results[0].URL, opts, results[0].Title, results[0].Channel, reply)
 	}
 
 	// Quoted plain text -> emotional TTS inside the Tape Deck.
@@ -414,10 +393,7 @@ func tapeHandler(ctx context.Context, msg command.Message, args []string, reply 
 		if strings.EqualFold(res.Format, "wav") {
 			ext = ".wav"
 		}
-		title := opts.Query
-		if title == "" {
-			title = truncateRunes(strings.Join(strings.Fields(quoted), " "), 34)
-		}
+		title := truncateRunes(strings.Join(strings.Fields(quoted), " "), 34)
 		artist := "SonicOS " + strings.ToUpper(res.Provider)
 		deck, err := tapedeck.BuildDeck(ctx, tapedeck.BuildInput{
 			AudioData: res.Audio,
@@ -440,7 +416,7 @@ func tapeHandler(ctx context.Context, msg command.Message, args []string, reply 
 
 	return reply(ctx, command.Reply{
 		Text: fmt.Sprintf(
-			"📼 *SonicOS Tape Deck*\n• Reply to audio, voice note, video, sound sticker, link, or text with `%stape`\n• Search & play a track: `%splay tape [1:15] [--theme=obsidian|steel|crimson|lime|amber] <song>`",
+			"📼 *SonicOS Tape Deck*\n• Play a song in Tape Deck: `%stape [1:15] [--theme=obsidian|steel|crimson|lime|amber] <song name or URL>`\n• Convert a song/audio/video/voice/text: reply to it with `%stape [1:15] [theme]`",
 			prefix, prefix,
 		),
 	})

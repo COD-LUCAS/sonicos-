@@ -252,6 +252,7 @@ type VideoReply struct {
 	FilePath string
 	Thumb    []byte
 	Caption  string
+	Mentions []string
 	Seconds  uint32
 	Width    uint32
 	Height   uint32

@@ -362,13 +362,17 @@ func (b *Bot) handleIncomingRevoke(ctx context.Context, evt *events.Message, tar
 		return
 	}
 
-	senderUser := stripJIDUser(entry.SenderJID)
-	if senderUser == "" {
-		senderUser = stripJIDUser(evt.Info.Sender.String())
+	rawSender := entry.SenderJID
+	if rawSender == "" {
+		rawSender = evt.Info.Sender.ToNonAD().String()
 	}
-	who := "@" + senderUser
+	mentionJID, mentionUser := b.resolvePrivacyMention(ctx, destJID, rawSender, "")
+	if mentionUser == "" {
+		mentionUser = stripJIDUser(rawSender)
+	}
+	who := "@" + mentionUser
 	if entry.SenderName != "" && !entry.Group {
-		who = fmt.Sprintf("%s (+%s)", entry.SenderName, senderUser)
+		who = fmt.Sprintf("%s (+%s)", entry.SenderName, mentionUser)
 	}
 	header := fmt.Sprintf("🗑️ *Deleted Message Recovered*\nFrom: %s", who)
 	if entry.Group {
@@ -384,9 +388,9 @@ func (b *Bot) handleIncomingRevoke(ctx context.Context, evt *events.Message, tar
 		header += "\n\n" + entry.Text
 	}
 
-	mentions := []string(nil)
-	if entry.SenderJID != "" {
-		mentions = []string{entry.SenderJID}
+	var mentions []string
+	if mentionJID != "" {
+		mentions = []string{mentionJID}
 	}
 
 	sendCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
@@ -410,13 +414,59 @@ func (b *Bot) handleIncomingRevoke(ctx context.Context, evt *events.Message, tar
 	}, entry.StickerAnimated)
 }
 
+func (b *Bot) resolvePrivacyMention(ctx context.Context, destJID types.JID, rawSenderJID, senderAlt string) (string, string) {
+	rawSenderJID = strings.TrimSpace(rawSenderJID)
+	senderAlt = strings.TrimSpace(senderAlt)
+	rawUser := stripJIDUser(rawSenderJID)
+	altUser := stripJIDUser(senderAlt)
+
+	if destJID.Server == types.GroupServer && b != nil && b.groups != nil {
+		if info, err := b.groups.GetInfo(ctx, destJID.ToNonAD().String()); err == nil {
+			for _, p := range info.Participants {
+				pJIDUser := stripJIDUser(p.JID)
+				pLIDUser := stripJIDUser(p.LID)
+				pPNUser := stripJIDUser(p.PhoneNumber)
+				matchesRaw := rawUser != "" && (pJIDUser == rawUser || pLIDUser == rawUser || pPNUser == rawUser)
+				matchesAlt := altUser != "" && (pJIDUser == altUser || pLIDUser == altUser || pPNUser == altUser)
+				if (matchesRaw || matchesAlt) && strings.TrimSpace(p.JID) != "" {
+					if parsed, perr := types.ParseJID(strings.TrimSpace(p.JID)); perr == nil && !parsed.IsEmpty() {
+						nonAD := parsed.ToNonAD()
+						return nonAD.String(), nonAD.User
+					}
+					return p.JID, pJIDUser
+				}
+			}
+		}
+	}
+
+	if parsed, err := types.ParseJID(rawSenderJID); err == nil && !parsed.IsEmpty() {
+		nonAD := parsed.ToNonAD()
+		if nonAD.Server == types.HiddenUserServer {
+			if alt, aerr := types.ParseJID(senderAlt); aerr == nil && !alt.IsEmpty() && alt.ToNonAD().Server == types.DefaultUserServer {
+				nonAD = alt.ToNonAD()
+			} else if b != nil && b.client != nil && b.client.Store != nil && b.client.Store.LIDs != nil {
+				if pn, lerr := b.client.Store.LIDs.GetPNForLID(ctx, nonAD); lerr == nil && !pn.IsEmpty() {
+					nonAD = pn.ToNonAD()
+				}
+			}
+		}
+		return nonAD.String(), nonAD.User
+	}
+	return rawSenderJID, rawUser
+}
+
 func (b *Bot) forwardViewOnceMedia(ctx context.Context, evt *events.Message, target, caption string, att command.Attachment) {
 	destJID, ok := b.resolvePrivacyTargetJID(target, evt.Info.Chat.ToNonAD().String())
 	if !ok || b.client == nil {
 		return
 	}
-	senderJID := evt.Info.Sender.ToNonAD().String()
-	header := fmt.Sprintf("👁️ *Auto-View-Once Captured*\nFrom: @%s", stripJIDUser(senderJID))
+	senderAlt, _ := resolveAltJIDs(b.client, evt)
+	rawSender := evt.Info.Sender.ToNonAD().String()
+	mentionJID, mentionUser := b.resolvePrivacyMention(ctx, destJID, rawSender, senderAlt)
+	if mentionUser == "" {
+		mentionUser = stripJIDUser(rawSender)
+	}
+	header := fmt.Sprintf("👁️ *Auto-View-Once Captured*\nFrom: @%s", mentionUser)
 	if evt.Info.IsGroup {
 		chatTitle := evt.Info.Chat.ToNonAD().String()
 		if b.groups != nil {
@@ -429,7 +479,11 @@ func (b *Bot) forwardViewOnceMedia(ctx context.Context, evt *events.Message, tar
 	if caption != "" {
 		header += "\nCaption: " + caption
 	}
-	b.sendRecoveredMedia(ctx, destJID, header, []string{senderJID}, att, false)
+	var mentions []string
+	if mentionJID != "" {
+		mentions = []string{mentionJID}
+	}
+	b.sendRecoveredMedia(ctx, destJID, header, mentions, att, false)
 }
 
 func (b *Bot) sendRecoveredMedia(ctx context.Context, destJID types.JID, header string, mentions []string, att command.Attachment, stickerAnimated bool) {
@@ -445,8 +499,9 @@ func (b *Bot) sendRecoveredMedia(ctx context.Context, destJID types.JID, header 
 		}, nil)
 	case command.MediaVideo:
 		msg, err = b.encodeVideoReply(ctx, command.VideoReply{
-			Data:    att.Data,
-			Caption: header,
+			Data:     att.Data,
+			Caption:  header,
+			Mentions: mentions,
 		}, nil)
 	case command.MediaAudio:
 		_, _, _, _ = b.sender.Send(ctx, destJID, &waE2E.Message{

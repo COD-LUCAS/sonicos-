@@ -6,6 +6,7 @@ import (
 
 	command "github.com/SafwanGanz/Sonicos/internal/commands"
 	"github.com/SafwanGanz/Sonicos/internal/functions/privacy"
+	"github.com/polymorfa/hypermeow"
 	"github.com/polymorfa/hypermeow/proto/waCommon"
 	"github.com/polymorfa/hypermeow/proto/waE2E"
 	"github.com/polymorfa/hypermeow/proto/waWeb"
@@ -367,5 +368,62 @@ func TestViewOnceUnwrappedByHypermeowAndPlaceholderResend(t *testing.T) {
 	bot.hydrateQuotedViewOnce(t.Context(), &recoveredDecoded)
 	if recoveredDecoded.QuotedMedia == nil || recoveredDecoded.QuotedViewOnceUnavailable {
 		t.Fatalf("expected PDO resend to restore QuotedMedia and clear QuotedViewOnceUnavailable, got media=%v unavail=%v", recoveredDecoded.QuotedMedia, recoveredDecoded.QuotedViewOnceUnavailable)
+	}
+}
+
+func TestVideoMentionAndResolvePrivacyMention(t *testing.T) {
+	// 1. buildVideoMessage sets ContextInfo.MentionedJID when VideoReply.Mentions is provided.
+	videoMsg := buildVideoMessage(command.VideoReply{
+		Caption:  "👁️ *Auto-View-Once Captured*\nFrom: @917736889417",
+		Mentions: []string{"917736889417@s.whatsapp.net"},
+	}, whatsmeow.UploadResponse{
+		URL:           "https://mmg.whatsapp.net/v/t62/test-video",
+		DirectPath:    "/v/t62/test-video",
+		MediaKey:      []byte{1, 2, 3},
+		FileEncSHA256: []byte{4, 5, 6},
+		FileSHA256:    []byte{7, 8, 9},
+		FileLength:    100,
+	}, nil)
+	gotMentions := videoMsg.GetVideoMessage().GetContextInfo().GetMentionedJID()
+	if len(gotMentions) != 1 || gotMentions[0] != "917736889417@s.whatsapp.net" {
+		t.Fatalf("expected VideoMessage MentionedJID [917736889417@s.whatsapp.net], got %v", gotMentions)
+	}
+
+	// 2. resolvePrivacyMention resolves canonical participant JID in destination group and PN in DM.
+	groupJID := types.NewJID("120363432211893096", types.GroupServer)
+	gs := &groupService{cache: make(map[string]cachedGroupInfo)}
+	gs.Prime(&types.GroupInfo{
+		JID: groupJID,
+		Participants: []types.GroupParticipant{
+			{
+				JID:         types.NewJID("917736889417", types.DefaultUserServer),
+				LID:         types.NewJID("181729092481146", types.HiddenUserServer),
+				PhoneNumber: types.NewJID("917736889417", types.DefaultUserServer),
+			},
+			{
+				JID: types.NewJID("225078163808277", types.HiddenUserServer),
+				LID: types.NewJID("225078163808277", types.HiddenUserServer),
+			},
+		},
+	})
+	bot := &Bot{groups: gs}
+
+	// Group destination: matches LID participant and returns canonical PN participant JID/user.
+	j1, u1 := bot.resolvePrivacyMention(t.Context(), groupJID, "181729092481146@lid", "")
+	if j1 != "917736889417@s.whatsapp.net" || u1 != "917736889417" {
+		t.Fatalf("expected group mention 917736889417@s.whatsapp.net / 917736889417, got %q / %q", j1, u1)
+	}
+
+	// Group destination where participant's canonical JID is LID: keeps that LID JID so WhatsApp highlights it.
+	j2, u2 := bot.resolvePrivacyMention(t.Context(), groupJID, "225078163808277@lid", "")
+	if j2 != "225078163808277@lid" || u2 != "225078163808277" {
+		t.Fatalf("expected LID-addressed group mention 225078163808277@lid / 225078163808277, got %q / %q", j2, u2)
+	}
+
+	// DM destination: resolves @lid to @s.whatsapp.net via senderAlt.
+	dmJID := types.NewJID("918606470200", types.DefaultUserServer)
+	j3, u3 := bot.resolvePrivacyMention(t.Context(), dmJID, "181729092481146@lid", "917736889417@s.whatsapp.net")
+	if j3 != "917736889417@s.whatsapp.net" || u3 != "917736889417" {
+		t.Fatalf("expected DM mention resolved via senderAlt to 917736889417@s.whatsapp.net / 917736889417, got %q / %q", j3, u3)
 	}
 }

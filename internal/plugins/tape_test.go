@@ -68,6 +68,11 @@ func TestParseTapeArgsPreservesSongNumbersAndExtractsFlags(t *testing.T) {
 	if p5.EditBypass == nil || *p5.EditBypass || p5.Query != "VOGUE" {
 		t.Fatalf("expected --no-edit flag parsed cleanly: %+v", p5)
 	}
+
+	p6 := parseTapeArgs([]string{"crimson"}, true)
+	if !p6.HasTheme || p6.Theme.ID != "crimson" || p6.Query != "" {
+		t.Fatalf("expected bare theme word resolved on quoted mode: %+v", p6)
+	}
 }
 
 func TestTapeHandlerQuotedAudioAndUsage(t *testing.T) {
@@ -79,18 +84,18 @@ func TestTapeHandlerQuotedAudioAndUsage(t *testing.T) {
 		emptyReply = r
 		return nil
 	})
-	if err != nil || !strings.Contains(emptyReply.Text, "play tape") {
+	if err != nil || !strings.Contains(emptyReply.Text, "<song name or URL>") || strings.Contains(emptyReply.Text, "play tape") {
 		t.Fatalf("unexpected empty !tape reply: err=%v reply=%+v", err, emptyReply)
 	}
 
-	// Play tape empty usage
+	// Play empty usage stays MP3-only (no play tape hijack)
 	var playEmpty command.Reply
-	err = playHandler(ctx, command.Message{}, []string{"tape"}, func(_ context.Context, r command.Reply) error {
+	err = playHandler(ctx, command.Message{}, nil, func(_ context.Context, r command.Reply) error {
 		playEmpty = r
 		return nil
 	})
-	if err != nil || !strings.Contains(playEmpty.Text, "play tape") {
-		t.Fatalf("unexpected empty !play tape reply: err=%v reply=%+v", err, playEmpty)
+	if err != nil || !strings.Contains(playEmpty.Text, "<song name or lyrics>") || strings.Contains(playEmpty.Text, "play tape") {
+		t.Fatalf("unexpected empty !play reply: err=%v reply=%+v", err, playEmpty)
 	}
 
 	// Non-audio sticker rejection
