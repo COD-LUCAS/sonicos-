@@ -640,3 +640,183 @@ func TestSummarizeDownloadError(t *testing.T) {
 		}
 	}
 }
+
+func TestDownloadOptionYouTubeClientFallback(t *testing.T) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("ffmpeg not installed")
+	}
+
+	tmpDir := t.TempDir()
+	cookieFile := filepath.Join(tmpDir, "cookies.txt")
+	if err := os.WriteFile(cookieFile, []byte("# Netscape HTTP Cookie File\n"), 0o600); err != nil {
+		t.Fatalf("write dummy cookies: %v", err)
+	}
+	t.Setenv("COOKIES_FILE", cookieFile)
+	t.Setenv("COOKIES_B64", "")
+	t.Setenv("BGUTIL_POT_HOME", "/opt/bgutil/server")
+
+	mockMP3 := filepath.Join(tmpDir, "sample.mp3")
+	if out, err := exec.Command("ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=1", "-c:a", "libmp3lame", mockMP3).CombinedOutput(); err != nil {
+		t.Fatalf("ffmpeg mock mp3: %v\n%s", err, string(out))
+	}
+	mockMP4 := filepath.Join(tmpDir, "sample.mp4")
+	if out, err := exec.Command("ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "color=c=black:s=320x240:d=1", "-f", "lavfi", "-i", "sine=frequency=440:duration=1", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", mockMP4).CombinedOutput(); err != nil {
+		t.Fatalf("ffmpeg mock mp4: %v\n%s", err, string(out))
+	}
+
+	ytURL := "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+
+	t.Run("first fallback profile bypasses bot check without cookies", func(t *testing.T) {
+		mockBin := filepath.Join(tmpDir, "mock-ytdlp-profile1")
+		script := fmt.Sprintf(`#!/bin/sh
+out=""
+has_cookies=0
+has_pot=0
+is_audio=0
+client=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o) out="$2"; shift 2 ;;
+    --extract-audio) is_audio=1; shift ;;
+    --cookies) has_cookies=1; shift 2 ;;
+    --extractor-args)
+      case "$2" in
+        youtubepot-bgutilscript:*) has_pot=1 ;;
+        youtube:player_client=*) client="${2#youtube:player_client=}" ;;
+      esac
+      shift 2
+      ;;
+    *) shift ;;
+  esac
+done
+if [ "$has_pot" -ne 1 ]; then
+  echo "ERROR: missing bgutil PO token arg" >&2
+  exit 1
+fi
+if [ "$has_cookies" -eq 1 ] || [ "$client" != "android_vr,tv_embedded" ]; then
+  echo "ERROR: [youtube] dQw4w9WgXcQ: Sign in to confirm you're not a bot" >&2
+  exit 1
+fi
+if [ "$is_audio" -eq 1 ]; then
+  cp %q "${out%%%%.%%(ext)s}.mp3"
+else
+  cp %q "${out%%%%.%%(ext)s}.mp4"
+fi
+`, mockMP3, mockMP4)
+		if err := os.WriteFile(mockBin, []byte(script), 0o755); err != nil {
+			t.Fatalf("write mock yt-dlp: %v", err)
+		}
+		origBin := ytdlpBin
+		ytdlpBin = mockBin
+		t.Cleanup(func() { ytdlpBin = origBin })
+
+		audioOpt, _ := presetToOption("audio")
+		audioMF, err := downloadOption(context.Background(), ytURL, audioOpt)
+		if err != nil {
+			t.Fatalf("downloadOption audio fallback failed: %v", err)
+		}
+		audioMF.Close()
+
+		videoOpt, _ := presetToOption("video")
+		videoMF, err := downloadOption(context.Background(), ytURL, videoOpt)
+		if err != nil {
+			t.Fatalf("downloadOption video fallback failed: %v", err)
+		}
+		videoMF.Close()
+	})
+
+	t.Run("second fallback profile recovers after 403 on first profile", func(t *testing.T) {
+		mockBin := filepath.Join(tmpDir, "mock-ytdlp-profile2")
+		script := fmt.Sprintf(`#!/bin/sh
+out=""
+has_cookies=0
+client=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o) out="$2"; shift 2 ;;
+    --cookies) has_cookies=1; shift 2 ;;
+    --extractor-args)
+      case "$2" in
+        youtube:player_client=*) client="${2#youtube:player_client=}" ;;
+      esac
+      shift 2
+      ;;
+    *) shift ;;
+  esac
+done
+if [ "$has_cookies" -eq 1 ] || [ -z "$client" ]; then
+  echo "ERROR: [youtube] dQw4w9WgXcQ: Sign in to confirm you're not a bot" >&2
+  exit 1
+fi
+if [ "$client" = "android_vr,tv_embedded" ]; then
+  echo "ERROR: HTTP Error 403: Forbidden" >&2
+  exit 1
+fi
+if [ "$client" != "mweb,web_embedded,ios" ]; then
+  echo "ERROR: unexpected client $client" >&2
+  exit 1
+fi
+cp %q "${out%%%%.%%(ext)s}.mp3"
+`, mockMP3)
+		if err := os.WriteFile(mockBin, []byte(script), 0o755); err != nil {
+			t.Fatalf("write mock yt-dlp: %v", err)
+		}
+		origBin := ytdlpBin
+		ytdlpBin = mockBin
+		t.Cleanup(func() { ytdlpBin = origBin })
+
+		audioOpt, _ := presetToOption("audio")
+		audioMF, err := downloadOption(context.Background(), ytURL, audioOpt)
+		if err != nil {
+			t.Fatalf("downloadOption second profile fallback failed: %v", err)
+		}
+		audioMF.Close()
+	})
+}
+
+func TestProbeMediaYouTubeClientFallback(t *testing.T) {
+	tmpDir := t.TempDir()
+	cookieFile := filepath.Join(tmpDir, "cookies.txt")
+	if err := os.WriteFile(cookieFile, []byte("# Netscape HTTP Cookie File\n"), 0o600); err != nil {
+		t.Fatalf("write dummy cookies: %v", err)
+	}
+	t.Setenv("COOKIES_FILE", cookieFile)
+	t.Setenv("COOKIES_B64", "")
+
+	mockBin := filepath.Join(tmpDir, "mock-ytdlp-probe")
+	script := `#!/bin/sh
+has_cookies=0
+client=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --cookies) has_cookies=1; shift 2 ;;
+    --extractor-args)
+      case "$2" in
+        youtube:player_client=*) client="${2#youtube:player_client=}" ;;
+      esac
+      shift 2
+      ;;
+    *) shift ;;
+  esac
+done
+if [ "$has_cookies" -eq 1 ] || [ "$client" != "android_vr,tv_embedded" ]; then
+  echo "ERROR: [youtube] dQw4w9WgXcQ: Sign in to confirm you're not a bot" >&2
+  exit 1
+fi
+printf '{"title":"Fallback Track","duration":123,"formats":[{"format_id":"18","ext":"mp4","vcodec":"avc1","acodec":"mp4a","height":360,"width":640,"filesize":1048576}]}\n'
+`
+	if err := os.WriteFile(mockBin, []byte(script), 0o755); err != nil {
+		t.Fatalf("write mock yt-dlp: %v", err)
+	}
+	origBin := ytdlpBin
+	ytdlpBin = mockBin
+	t.Cleanup(func() { ytdlpBin = origBin })
+
+	meta, err := probeMedia(context.Background(), "https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+	if err != nil {
+		t.Fatalf("probeMedia fallback failed: %v", err)
+	}
+	if meta.Title != "Fallback Track" || len(meta.Formats) != 1 {
+		t.Fatalf("unexpected probe metadata: %+v", meta)
+	}
+}

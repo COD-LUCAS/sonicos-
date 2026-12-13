@@ -29,7 +29,7 @@ func init() {
 			Name:        "top",
 			Aliases:     []string{"stats", "leaderboard", "lb"},
 			Category:    "Group (Members)",
-			Description: "Show the group activity leaderboard card",
+			Description: "Show the group activity leaderboard card (admins: !top auto daily|weekly|off)",
 			Handler:     groupTopCmd,
 		},
 		{
@@ -153,7 +153,10 @@ func quoteCardCmd(ctx context.Context, msg command.Message, args []string, reply
 	})
 }
 
-func groupTopCmd(ctx context.Context, msg command.Message, _ []string, reply command.ReplyFunc) error {
+func groupTopCmd(ctx context.Context, msg command.Message, args []string, reply command.ReplyFunc) error {
+	if len(args) > 0 && strings.EqualFold(strings.TrimSpace(args[0]), "auto") {
+		return handleTopAutoDigest(ctx, msg, args[1:], reply)
+	}
 	info, ok, err := requireGroup(ctx, msg, reply)
 	if !ok || err != nil {
 		return err
@@ -233,6 +236,66 @@ func groupTopCmd(ctx context.Context, msg command.Message, _ []string, reply com
 	}
 
 	return reply(ctx, command.Reply{Text: fallbackCap.String()})
+}
+
+func handleTopAutoDigest(ctx context.Context, msg command.Message, args []string, reply command.ReplyFunc) error {
+	if _, ok, err := requireGroupAdmin(ctx, msg, reply, false); !ok || err != nil {
+		return err
+	}
+	if msg.ModerationStore == nil {
+		return reply(ctx, command.Reply{Text: "Moderation storage is unavailable right now."})
+	}
+	schedStore, ok := msg.ModerationStore.(command.ScheduledActionStore)
+	if !ok {
+		return reply(ctx, command.Reply{Text: "Scheduled digest storage is unavailable right now."})
+	}
+	p := botPrefix()
+	if len(args) == 0 || strings.EqualFold(args[0], "status") {
+		s, _ := msg.ModerationStore.GetShields(ctx, msg.Chat)
+		mode := s.TopDigest
+		if mode == "" {
+			mode = "off"
+		}
+		return reply(ctx, command.Reply{
+			Text: fmt.Sprintf("📊 *Auto Leaderboard Digest*: *%s*\nUsage: `%stop auto <daily|weekly|off>`", strings.ToUpper(mode), p),
+		})
+	}
+	mode := strings.ToLower(strings.TrimSpace(args[0]))
+	switch mode {
+	case "daily", "day":
+		_, _ = schedStore.DeleteScheduledAction(ctx, msg.Chat, "top_weekly")
+		if err := schedStore.UpsertScheduledAction(ctx, command.ScheduledAction{
+			GroupJID:    msg.Chat,
+			Action:      "top_daily",
+			FireAt:      time.Now().Add(24 * time.Hour).Unix(),
+			IntervalSec: 24 * 3600,
+			CreatedBy:   msg.Sender,
+		}); err != nil {
+			return reply(ctx, command.Reply{Text: "Couldn't schedule daily digest."})
+		}
+		_ = msg.ModerationStore.SetShield(ctx, msg.Chat, "top_digest", "daily")
+		return reply(ctx, command.Reply{Text: "📊 *Daily* activity leaderboard digest turned *ON* (posts every 24h)."})
+	case "weekly", "week":
+		_, _ = schedStore.DeleteScheduledAction(ctx, msg.Chat, "top_daily")
+		if err := schedStore.UpsertScheduledAction(ctx, command.ScheduledAction{
+			GroupJID:    msg.Chat,
+			Action:      "top_weekly",
+			FireAt:      time.Now().Add(7 * 24 * time.Hour).Unix(),
+			IntervalSec: 7 * 24 * 3600,
+			CreatedBy:   msg.Sender,
+		}); err != nil {
+			return reply(ctx, command.Reply{Text: "Couldn't schedule weekly digest."})
+		}
+		_ = msg.ModerationStore.SetShield(ctx, msg.Chat, "top_digest", "weekly")
+		return reply(ctx, command.Reply{Text: "📊 *Weekly* activity leaderboard digest turned *ON* (posts every 7d)."})
+	case "off", "disable", "stop":
+		_, _ = schedStore.DeleteScheduledAction(ctx, msg.Chat, "top_daily")
+		_, _ = schedStore.DeleteScheduledAction(ctx, msg.Chat, "top_weekly")
+		_ = msg.ModerationStore.SetShield(ctx, msg.Chat, "top_digest", "off")
+		return reply(ctx, command.Reply{Text: "📊 Auto leaderboard digest turned *OFF*."})
+	default:
+		return reply(ctx, command.Reply{Text: fmt.Sprintf("Usage: `%stop auto <daily|weekly|off|status>`", p)})
+	}
 }
 
 func inactiveMembersCmd(ctx context.Context, msg command.Message, args []string, reply command.ReplyFunc) error {

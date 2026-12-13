@@ -115,7 +115,11 @@ func downloadHandler(ctx context.Context, message command.Message, args []string
 func playHandler(ctx context.Context, message command.Message, args []string, reply command.ReplyFunc) error {
 	query := strings.TrimSpace(strings.Join(args, " "))
 	if query == "" {
-		query = strings.TrimSpace(message.QuotedText)
+		if m := urlInText.FindString(message.QuotedText); m != "" {
+			query = m
+		} else {
+			query = strings.TrimSpace(message.QuotedText)
+		}
 	}
 	if query == "" {
 		return reply(ctx, command.Reply{Text: fmt.Sprintf("Usage: `%splay <song name or lyrics>`", botPrefix())})
@@ -127,11 +131,50 @@ func playHandler(ctx context.Context, message command.Message, args []string, re
 		}
 		return downloadValidatedURL(ctx, message, safeURL, "audio", reply)
 	}
+	if len(args) == 1 {
+		if m := urlInText.FindString(query); m != "" {
+			safeURL, err := validateMediaURL(ctx, m)
+			if err != nil {
+				return reply(ctx, command.Reply{Text: fmt.Sprintf("Invalid URL: %v", err)})
+			}
+			return downloadValidatedURL(ctx, message, safeURL, "audio", reply)
+		}
+	}
 	results, err := searchYouTube(ctx, query, 3)
 	if err != nil {
 		return replyDownloadError(ctx, "ytsearch:"+query, err, reply)
 	}
-	return downloadValidatedURL(ctx, message, results[0].URL, "audio", reply)
+
+	opt, _ := presetToOption("audio")
+	var lastErr error
+	var lastURL string
+	for i, res := range results {
+		safeURL, verr := validateMediaURL(ctx, res.URL)
+		if verr != nil {
+			lastErr = verr
+			lastURL = res.URL
+			continue
+		}
+		mf, derr := downloadOption(ctx, safeURL, opt)
+		if derr != nil {
+			lastErr = derr
+			lastURL = safeURL
+			if shouldFallbackSearchCandidate(derr) && i+1 < len(results) {
+				slog.Warn("play: candidate failed, trying next search result", "index", i, "url", safeURL, "error", derr)
+				continue
+			}
+			break
+		}
+		defer mf.Close()
+
+		title := strings.TrimSpace(res.Title)
+		if title == "" {
+			title = hostFallbackTitle(safeURL)
+		}
+		caption := fmt.Sprintf("%s\n%s · via Sonicos", title, opt.Label)
+		return sendMediaReply(ctx, mf, opt.Kind, title, caption, reply)
+	}
+	return replyDownloadError(ctx, lastURL, lastErr, reply)
 }
 
 func searchAndSendPoll(ctx context.Context, message command.Message, query, preset string, reply command.ReplyFunc) error {

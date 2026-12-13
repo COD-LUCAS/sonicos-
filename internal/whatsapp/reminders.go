@@ -3,10 +3,13 @@ package whatsapp
 import (
 	"context"
 	"fmt"
+	"image"
 	"strings"
 	"time"
 
 	command "github.com/SafwanGanz/Sonicos/internal/commands"
+	"github.com/SafwanGanz/Sonicos/internal/functions/welcomecard"
+	"github.com/SafwanGanz/Sonicos/internal/shared"
 	"github.com/polymorfa/hypermeow/proto/waE2E"
 	"github.com/polymorfa/hypermeow/types"
 	"google.golang.org/protobuf/proto"
@@ -16,6 +19,7 @@ func (b *Bot) dispatchDueReminders(ctx context.Context) {
 	if b == nil || b.moderation == nil || b.client == nil || !b.client.IsConnected() {
 		return
 	}
+	b.dispatchDueScheduledActions(ctx)
 	reminders, err := b.moderation.PopDueReminders(ctx, time.Now().Unix(), 20)
 	if err != nil {
 		if b.logger != nil {
@@ -157,4 +161,138 @@ func formatReminderInterval(sec int64) string {
 	default:
 		return d.String()
 	}
+}
+
+func (b *Bot) dispatchDueScheduledActions(ctx context.Context) {
+	schedStore, ok := b.moderation.(command.ScheduledActionStore)
+	if !ok {
+		return
+	}
+	actions, err := schedStore.PopDueScheduledActions(ctx, time.Now().Unix(), 20)
+	if err != nil {
+		if b.logger != nil {
+			b.logger.Warn("pop due scheduled actions", "error", err)
+		}
+		return
+	}
+	for _, a := range actions {
+		if cfg, err := b.moderation.GetGroupConfig(ctx, a.GroupJID); err == nil && !cfg.BotEnabled {
+			continue
+		}
+		chatJID, err := types.ParseJID(a.GroupJID)
+		if err != nil || chatJID.IsEmpty() {
+			continue
+		}
+		switch a.Action {
+		case "mute":
+			if b.groups == nil {
+				continue
+			}
+			if err := b.groups.SetAnnounce(ctx, a.GroupJID, true); err != nil {
+				if b.logger != nil {
+					b.logger.Warn("scheduled mute failed", "group", a.GroupJID, "error", err)
+				}
+				continue
+			}
+			_, _, _, _ = b.sender.Send(ctx, chatJID, &waE2E.Message{
+				ExtendedTextMessage: &waE2E.ExtendedTextMessage{
+					Text: proto.String("🔒 Group muted (scheduled)."),
+				},
+			})
+		case "unmute":
+			if b.groups == nil {
+				continue
+			}
+			if err := b.groups.SetAnnounce(ctx, a.GroupJID, false); err != nil {
+				if b.logger != nil {
+					b.logger.Warn("scheduled unmute failed", "group", a.GroupJID, "error", err)
+				}
+				continue
+			}
+			_, _, _, _ = b.sender.Send(ctx, chatJID, &waE2E.Message{
+				ExtendedTextMessage: &waE2E.ExtendedTextMessage{
+					Text: proto.String("🔓 Group unmuted (scheduled)."),
+				},
+			})
+		case "top_daily", "top_weekly":
+			b.sendScheduledTopDigest(ctx, chatJID, a.GroupJID, a.Action)
+		}
+	}
+}
+
+func (b *Bot) sendScheduledTopDigest(ctx context.Context, chatJID types.JID, groupJID, action string) {
+	entries, totalMsgs, totalStickers, err := b.moderation.GetTopActivity(ctx, groupJID, 7)
+	if err != nil || len(entries) == 0 {
+		return
+	}
+	groupName := groupJID
+	var groupIcon image.Image
+	if b.groups != nil {
+		if info, gerr := b.groups.GetInfo(ctx, groupJID); gerr == nil && strings.TrimSpace(info.Name) != "" {
+			groupName = info.Name
+		}
+	}
+	if b.welcomeService != nil {
+		groupIcon = b.welcomeService.FetchGroupIcon(ctx, groupJID)
+	}
+	themeMode := "dark"
+	if cfg, err := b.moderation.GetGroupConfig(ctx, groupJID); err == nil && cfg.WelcomeTheme != "" {
+		themeMode = cfg.WelcomeTheme
+	}
+	label := "Daily"
+	if action == "top_weekly" {
+		label = "Weekly"
+	}
+	cardEntries := make([]welcomecard.LeaderboardEntry, 0, len(entries))
+	for _, e := range entries {
+		name := strings.TrimSpace(e.DisplayName)
+		if b.welcomeService != nil {
+			if resolved := strings.TrimSpace(b.welcomeService.ResolvePublicName(ctx, groupJID, e.UserJID, name)); resolved != "" && resolved != "New Member" {
+				name = resolved
+			}
+		}
+		if name == "" {
+			name = jidUser(e.UserJID)
+		}
+		cardEntries = append(cardEntries, welcomecard.LeaderboardEntry{
+			Name:     name,
+			Messages: e.Messages,
+			Stickers: e.Stickers,
+		})
+	}
+	caption := fmt.Sprintf("📊 *%s Group Activity Digest — %s*\n_%d messages · %d stickers tracked_", label, groupName, totalMsgs, totalStickers)
+	if release, slotErr := shared.AcquireRenderSlot(ctx); slotErr == nil {
+		jpegData, thumbData, w, h, renderErr := welcomecard.GenerateLeaderboardJPEG(welcomecard.LeaderboardOptions{
+			GroupName:     groupName,
+			GroupIcon:     groupIcon,
+			TotalMessages: totalMsgs,
+			TotalStickers: totalStickers,
+			Entries:       cardEntries,
+			ThemeMode:     themeMode,
+		})
+		release()
+		if renderErr == nil && len(jpegData) > 0 {
+			if imgMsg, encErr := b.encodeImageReply(ctx, command.ImageReply{
+				Data:     jpegData,
+				Thumb:    thumbData,
+				MIMEType: "image/jpeg",
+				Width:    uint32(w),
+				Height:   uint32(h),
+				Caption:  caption,
+			}, nil); encErr == nil && imgMsg != nil {
+				_, _, _, _ = b.sender.Send(ctx, chatJID, imgMsg)
+				return
+			}
+		}
+	}
+	var fallback strings.Builder
+	fallback.WriteString(caption)
+	for i, ce := range cardEntries {
+		fmt.Fprintf(&fallback, "\n%d. *%s* — %d msgs (%d stickers)", i+1, ce.Name, ce.Messages, ce.Stickers)
+	}
+	_, _, _, _ = b.sender.Send(ctx, chatJID, &waE2E.Message{
+		ExtendedTextMessage: &waE2E.ExtendedTextMessage{
+			Text: proto.String(fallback.String()),
+		},
+	})
 }

@@ -2,6 +2,7 @@ package plugins
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -221,29 +222,69 @@ func downloadWithYTDLP(ctx context.Context, dir, mediaURL string) (string, strin
 
 	isAudio := strings.Contains(mediaURL, "audio") || strings.Contains(mediaURL, "m4a") || strings.Contains(mediaURL, "opus")
 
-	var ytArgs []string
-	if isAudio {
-		ytArgs = append([]string{}, audioFormatArgs()...)
-	} else {
-		ytArgs = append([]string{}, videoFormatArgs()...)
-	}
-	ytArgs = append(ytArgs,
-		"-o", outputTemplate, "--no-playlist", "--no-warnings", "--ignore-errors",
-		"--no-simulate",
-	)
-	ytArgs = append(ytArgs, potProviderArgs()...)
-	ytArgs = append(ytArgs, mediaURL)
-
 	dlCtx, cancel := context.WithTimeout(ctx, 180*time.Second)
 	defer cancel()
 
-	cmd := exec.CommandContext(dlCtx, "yt-dlp", ytArgs...)
-	cmd.Dir = dir
-	output, err := cmd.CombinedOutput()
-	if err != nil {
-		if !isAudio && strings.Contains(string(output), "Requested format is not available") {
-			return downloadWithYTDLPFallback(dlCtx, dir, mediaURL)
+	runAttempt := func(useFallbackVideo bool, includeCookies bool, ytClientProfile string) ([]byte, error) {
+		clearDirEntries(dir)
+
+		var ytArgs []string
+		if isAudio {
+			ytArgs = append([]string{}, audioFormatArgs()...)
+		} else if useFallbackVideo {
+			ytArgs = append(ytArgs, "-f", "bestvideo+bestaudio/best", "--merge-output-format", "mp4", "--postprocessor-args", "Merger+ffmpeg:-movflags +faststart")
+		} else {
+			ytArgs = append([]string{}, videoFormatArgs()...)
 		}
+		ytArgs = append(ytArgs,
+			"-o", outputTemplate, "--no-playlist", "--no-warnings", "--ignore-errors",
+			"--no-simulate",
+		)
+		ytArgs = append(ytArgs, potProviderArgs()...)
+		if ytClientProfile != "" {
+			ytArgs = append(ytArgs, "--extractor-args", "youtube:player_client="+ytClientProfile)
+		}
+		if includeCookies {
+			ytArgs = append(ytArgs, cookieArgs()...)
+		}
+		ytArgs = append(ytArgs, proxyArgs(mediaURL)...)
+		ytArgs = append(ytArgs, "--", mediaURL)
+
+		cmd := exec.CommandContext(dlCtx, ytdlpBin, ytArgs...)
+		cmd.Dir = dir
+		return cmd.CombinedOutput()
+	}
+
+	output, err := runAttempt(false, true, "")
+	if err != nil {
+		if errors.Is(err, context.Canceled) || dlCtx.Err() != nil {
+			return "", "", fmt.Errorf("yt-dlp failed: %v\n%s", err, string(output))
+		}
+		if isYouTubeURL(mediaURL) && isYouTubeRetryableOutput(string(output)) {
+			for _, profile := range youtubeFallbackClientProfiles {
+				if dlCtx.Err() != nil {
+					break
+				}
+				useFallbackVideo := !isAudio && strings.Contains(string(output), "Requested format is not available")
+				fbOut, fbErr := runAttempt(useFallbackVideo, false, profile)
+				if fbErr == nil {
+					output = fbOut
+					err = nil
+					break
+				}
+				output = fbOut
+				err = fbErr
+			}
+		} else if !isAudio && strings.Contains(string(output), "Requested format is not available") {
+			fbOut, fbErr := runAttempt(true, true, "")
+			if fbErr != nil {
+				return "", "", fmt.Errorf("yt-dlp fallback failed: %v\n%s", fbErr, string(fbOut))
+			}
+			output = fbOut
+			err = nil
+		}
+	}
+	if err != nil {
 		return "", "", fmt.Errorf("yt-dlp failed: %v\n%s", err, string(output))
 	}
 
@@ -259,31 +300,6 @@ func downloadWithYTDLP(ctx context.Context, dir, mediaURL string) (string, strin
 		mimeType = "audio/mpeg"
 	}
 	return path, mimeType, nil
-}
-
-func downloadWithYTDLPFallback(ctx context.Context, dir, mediaURL string) (string, string, error) {
-	outputTemplate := filepath.Join(dir, "%(title)s.%(ext)s")
-	ytArgs := append([]string{}, videoFormatArgs()...)
-	ytArgs = append(ytArgs,
-		"-o", outputTemplate, "--no-playlist", "--no-warnings", "--ignore-errors",
-		"--no-simulate",
-	)
-	ytArgs = append(ytArgs, potProviderArgs()...)
-	ytArgs = append(ytArgs, mediaURL)
-	cmd := exec.CommandContext(ctx, "yt-dlp", ytArgs...)
-	cmd.Dir = dir
-	output, err := cmd.CombinedOutput()
-	if err != nil {
-		return "", "", fmt.Errorf("yt-dlp fallback failed: %v\n%s", err, string(output))
-	}
-	path, perr := firstFile(dir)
-	if perr != nil {
-		return "", "", perr
-	}
-	if rerr := rejectAudioOnly(ctx, path, true); rerr != nil {
-		return "", "", rerr
-	}
-	return path, "video/mp4", nil
 }
 
 func firstFile(dir string) (string, error) {

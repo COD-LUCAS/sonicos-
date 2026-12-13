@@ -41,6 +41,7 @@ type Bot struct {
 	sender     *dispatcher.Sender
 	moderation command.ModerationStore
 	groups     *groupService
+	accountSvc command.AccountService
 	audioCache *stickerAudioCache
 	voCache    *viewOnceCache
 	fastStore  *fastDeviceContainer
@@ -77,7 +78,32 @@ type Bot struct {
 	listenerMu sync.RWMutex
 	listener   EventListener
 
+	callReplyMu sync.Mutex
+	callReplies map[string]time.Time
+
 	welcomeService *welcome.Service
+}
+
+func (b *Bot) shouldSendCallReply(callerKey string) bool {
+	if b == nil || callerKey == "" {
+		return false
+	}
+	now := b.currentTime()
+	b.callReplyMu.Lock()
+	defer b.callReplyMu.Unlock()
+	if b.callReplies == nil {
+		b.callReplies = make(map[string]time.Time)
+	}
+	for k, exp := range b.callReplies {
+		if now.After(exp) {
+			delete(b.callReplies, k)
+		}
+	}
+	if exp, ok := b.callReplies[callerKey]; ok && now.Before(exp) {
+		return false
+	}
+	b.callReplies[callerKey] = now.Add(5 * time.Minute)
+	return true
 }
 
 // CallClient returns the meowcaller engine used for group audio streaming.
@@ -396,12 +422,14 @@ func NewBot(store *sqlstore.Container, processor *command.Processor, workers, qu
 		}
 		return &resp, nil
 	}
+	groupsSvc := newGroupServiceCache(client)
 	bot := &Bot{
 		client:              client,
 		callClient:          callClient,
 		processor:           processor,
 		sender:              dispatcher.New(sendFn, StripQuotedContext, dispatcher.DefaultFallbackTimeout),
-		groups:              newGroupServiceCache(client),
+		groups:              groupsSvc,
+		accountSvc:          newAccountService(client, groupsSvc),
 		audioCache:          newStickerAudioCache(),
 		voCache:             newViewOnceCache(),
 		workers:             workers,
@@ -509,12 +537,20 @@ func (b *Bot) handleEvent(ctx context.Context) whatsmeow.EventHandler {
 				go b.handleIncomingRevoke(ctx, evt, targetChat, targetMsgID)
 				return
 			}
+			if targetChat, targetMsgID, newText, isEdit := isEditProtocolMessage(evt); isEdit {
+				go b.handleIncomingEdit(ctx, evt, targetChat, targetMsgID, newText)
+				return
+			}
 			b.rememberViewOnce(ctx, evt)
 			b.observeMessageForPrivacy(ctx, evt)
 			if b.logger != nil {
 				b.logger.Debug("received WhatsApp message", "chat", evt.Info.Chat.String(), "sender", evt.Info.Sender.String(), "message_id", evt.Info.ID)
 			}
 			b.deliverMessage(ctx, evt)
+		case *events.CallOffer:
+			if evt != nil {
+				go b.handleIncomingCallOffer(ctx, evt)
+			}
 		case *events.UndecryptableMessage:
 			b.handleUndecryptableMessage(ctx, evt)
 		case *events.OfflineSyncPreview:
@@ -537,7 +573,7 @@ func (b *Bot) handleEvent(ctx context.Context) whatsmeow.EventHandler {
 			if evt != nil && b.groups != nil {
 				b.groups.Invalidate(evt.JID.String())
 			}
-			if evt != nil && (len(evt.Join) > 0 || len(evt.Leave) > 0) && b.welcomeService != nil {
+			if evt != nil && (len(evt.Join) > 0 || len(evt.Leave) > 0 || len(evt.Promote) > 0 || len(evt.Demote) > 0) && b.welcomeService != nil {
 				if reason, ignore := b.shouldIgnoreGroupChange(evt); ignore {
 					if b.logger != nil {
 						b.logger.Debug("ignoring group change event", "group", evt.JID.String(), "reason", reason)

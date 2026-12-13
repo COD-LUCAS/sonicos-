@@ -156,6 +156,7 @@ func (b *Bot) processMessage(ctx context.Context, evt *events.Message) error {
 		}
 	}
 	message.ModerationStore = b.moderation
+	message.AccountService = b.accountSvc
 	message.WelcomeService = b.welcomeService
 	message.ProfileLookup = b.welcomeService
 	if b.groups != nil {

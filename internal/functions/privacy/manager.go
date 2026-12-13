@@ -3,7 +3,9 @@ package privacy
 import (
 	"container/list"
 	"context"
+	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -13,7 +15,13 @@ import (
 
 const (
 	SettingAntiDeleteTarget = "privacy_antidelete_target"
+	SettingAntiDeleteChats  = "privacy_antidelete_chats"
+	SettingAntiEditTarget   = "privacy_antiedit_target"
+	SettingAntiEditChats    = "privacy_antiedit_chats"
+	SettingAntiCallEnabled  = "privacy_anticall_enabled"
+	SettingAntiCallMessage  = "privacy_anticall_message"
 	SettingAutoVVTarget     = "privacy_autovv_target"
+	SettingAutoVVChats      = "privacy_autovv_chats"
 	SettingAutoStatusView   = "privacy_autostatus_view"
 	SettingAutoStatusLike   = "privacy_autostatus_like"
 	SettingAutoStatusEmojis = "privacy_autostatus_emojis"
@@ -31,7 +39,13 @@ var defaultStatusEmojis = []string{"❤️", "🔥", "👏", "😍"}
 // Config stores runtime privacy & status automation flags. Every toggle defaults OFF.
 type Config struct {
 	AntiDeleteTarget string   `json:"antidelete_target"`
+	AntiDeleteChats  []string `json:"antidelete_chats,omitempty"`
+	AntiEditTarget   string   `json:"antiedit_target"`
+	AntiEditChats    []string `json:"antiedit_chats,omitempty"`
+	AntiCallEnabled  bool     `json:"anticall_enabled"`
+	AntiCallMessage  string   `json:"anticall_message,omitempty"`
 	AutoVVTarget     string   `json:"autovv_target"`
+	AutoVVChats      []string `json:"autovv_chats,omitempty"`
 	AutoStatusView   bool     `json:"autostatus_view"`
 	AutoStatusLike   bool     `json:"autostatus_like"`
 	AutoStatusEmojis []string `json:"autostatus_emojis"`
@@ -196,6 +210,31 @@ func (c *MessageCache) Peek(chatJID, messageID string) (CachedMessage, bool) {
 	return entry, true
 }
 
+// UpdateText replaces the cached text for an existing message while returning
+// its prior snapshot so consecutive edits display the true before/after diff.
+func (c *MessageCache) UpdateText(chatJID, messageID, newText string) (CachedMessage, bool) {
+	key := msgKey(chatJID, messageID)
+	now := c.now()
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.pruneExpiredLocked(now)
+
+	elem, ok := c.items[key]
+	if !ok {
+		return CachedMessage{}, false
+	}
+	ptr := elem.Value.(*CachedMessage)
+	if now.Sub(ptr.CachedAt) > cacheEntryTTL {
+		c.removeElementLocked(elem)
+		return CachedMessage{}, false
+	}
+	prev := *ptr
+	ptr.Text = newText
+	c.ll.MoveToFront(elem)
+	return prev, true
+}
+
 // MarkBotRevoked records a message deleted intentionally by Sonicos so anti-delete ignores it.
 func (c *MessageCache) MarkBotRevoked(chatJID, messageID string) {
 	key := msgKey(chatJID, messageID)
@@ -270,6 +309,7 @@ func NewManager() *Manager {
 	return &Manager{
 		cfg: Config{
 			AntiDeleteTarget: "off",
+			AntiEditTarget:   "off",
 			AutoVVTarget:     "off",
 			AutoStatusEmojis: append([]string(nil), defaultStatusEmojis...),
 		},
@@ -293,6 +333,9 @@ func (m *Manager) Config() Config {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	out := m.cfg
+	out.AntiDeleteChats = append([]string(nil), m.cfg.AntiDeleteChats...)
+	out.AntiEditChats = append([]string(nil), m.cfg.AntiEditChats...)
+	out.AutoVVChats = append([]string(nil), m.cfg.AutoVVChats...)
 	out.AutoStatusEmojis = append([]string(nil), m.cfg.AutoStatusEmojis...)
 	return out
 }
@@ -302,6 +345,7 @@ func (m *Manager) ResetForTest() {
 	m.mu.Lock()
 	m.cfg = Config{
 		AntiDeleteTarget: "off",
+		AntiEditTarget:   "off",
 		AutoVVTarget:     "off",
 		AutoStatusEmojis: append([]string(nil), defaultStatusEmojis...),
 	}
@@ -359,10 +403,30 @@ func (m *Manager) LoadFromStore(ctx context.Context, store command.ModerationSto
 			m.cfg.AntiDeleteTarget = norm
 		}
 	}
+	if v := readSetting(SettingAntiDeleteChats); v != "" {
+		m.cfg.AntiDeleteChats = parseChatList(v)
+	}
+	if v := readSetting(SettingAntiEditTarget); v != "" {
+		if norm, err := NormalizeTarget(v, true); err == nil {
+			m.cfg.AntiEditTarget = norm
+		}
+	}
+	if v := readSetting(SettingAntiEditChats); v != "" {
+		m.cfg.AntiEditChats = parseChatList(v)
+	}
+	if v := readSetting(SettingAntiCallEnabled); v != "" {
+		m.cfg.AntiCallEnabled = v == "1" || strings.EqualFold(v, "true") || strings.EqualFold(v, "on")
+	}
+	if v := readSetting(SettingAntiCallMessage); v != "" {
+		m.cfg.AntiCallMessage = v
+	}
 	if v := readSetting(SettingAutoVVTarget); v != "" {
 		if norm, err := NormalizeTarget(v, false); err == nil {
 			m.cfg.AutoVVTarget = norm
 		}
+	}
+	if v := readSetting(SettingAutoVVChats); v != "" {
+		m.cfg.AutoVVChats = parseChatList(v)
 	}
 	if v := readSetting(SettingAutoStatusView); v != "" {
 		m.cfg.AutoStatusView = v == "1" || strings.EqualFold(v, "true") || strings.EqualFold(v, "on")
@@ -409,6 +473,297 @@ func (m *Manager) SetAutoVVTarget(ctx context.Context, store command.ModerationS
 	m.cfg.AutoVVTarget = norm
 	m.mu.Unlock()
 	return norm, nil
+}
+
+// IsAntiDeleteChatEnabled reports whether any of chatIDs is explicitly scoped for anti-delete.
+func (m *Manager) IsAntiDeleteChatEnabled(chatIDs ...string) bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return hasAnyChatID(m.cfg.AntiDeleteChats, chatIDs...)
+}
+
+// IsAutoVVChatEnabled reports whether any of chatIDs is explicitly scoped for auto-vv.
+func (m *Manager) IsAutoVVChatEnabled(chatIDs ...string) bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return hasAnyChatID(m.cfg.AutoVVChats, chatIDs...)
+}
+
+// ResolveAntiDeleteTarget returns the anti-delete destination for the given chat identifiers.
+// Per-chat "here" entries take precedence and forward only within that chat; otherwise the
+// global target ("owner", "chat", explicit JID, or "off") applies.
+func (m *Manager) ResolveAntiDeleteTarget(chatIDs ...string) string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return resolveScopedOrGlobal(m.cfg.AntiDeleteTarget, m.cfg.AntiDeleteChats, chatIDs...)
+}
+
+// ResolveAutoVVTarget returns the auto-view-once destination for the given chat identifiers.
+// Per-chat "here" entries take precedence and forward only within that chat; otherwise the
+// global target ("owner", explicit JID, or "off") applies.
+func (m *Manager) ResolveAutoVVTarget(chatIDs ...string) string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return resolveScopedOrGlobal(m.cfg.AutoVVTarget, m.cfg.AutoVVChats, chatIDs...)
+}
+
+// EnableAntiDeleteChat scopes anti-delete to the given chat identifiers.
+func (m *Manager) EnableAntiDeleteChat(ctx context.Context, store command.ModerationStore, chatIDs ...string) error {
+	return m.updateScopedChats(ctx, store, SettingAntiDeleteChats, &m.cfg.AntiDeleteChats, true, chatIDs...)
+}
+
+// DisableAntiDeleteChat removes the given chat identifiers from scoped anti-delete.
+func (m *Manager) DisableAntiDeleteChat(ctx context.Context, store command.ModerationStore, chatIDs ...string) (bool, error) {
+	return m.removeScopedChats(ctx, store, SettingAntiDeleteChats, &m.cfg.AntiDeleteChats, chatIDs...)
+}
+
+// ClearAntiDeleteChats removes all per-chat anti-delete entries.
+func (m *Manager) ClearAntiDeleteChats(ctx context.Context, store command.ModerationStore) error {
+	return m.clearScopedChats(ctx, store, SettingAntiDeleteChats, &m.cfg.AntiDeleteChats)
+}
+
+// SetAntiEditTarget sets and persists the anti-edit target ("off", "owner", "chat", or explicit JID).
+func (m *Manager) SetAntiEditTarget(ctx context.Context, store command.ModerationStore, target string) (string, error) {
+	norm, err := NormalizeTarget(target, true)
+	if err != nil {
+		return "", err
+	}
+	if store != nil {
+		if err := store.SetBotSetting(ctx, SettingAntiEditTarget, norm); err != nil {
+			return "", err
+		}
+	}
+	m.mu.Lock()
+	m.cfg.AntiEditTarget = norm
+	m.mu.Unlock()
+	return norm, nil
+}
+
+// IsAntiEditChatEnabled reports whether any of chatIDs is explicitly scoped for anti-edit.
+func (m *Manager) IsAntiEditChatEnabled(chatIDs ...string) bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return hasAnyChatID(m.cfg.AntiEditChats, chatIDs...)
+}
+
+// ResolveAntiEditTarget returns the anti-edit destination for the given chat identifiers.
+func (m *Manager) ResolveAntiEditTarget(chatIDs ...string) string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return resolveScopedOrGlobal(m.cfg.AntiEditTarget, m.cfg.AntiEditChats, chatIDs...)
+}
+
+// EnableAntiEditChat scopes anti-edit to the given chat identifiers.
+func (m *Manager) EnableAntiEditChat(ctx context.Context, store command.ModerationStore, chatIDs ...string) error {
+	return m.updateScopedChats(ctx, store, SettingAntiEditChats, &m.cfg.AntiEditChats, true, chatIDs...)
+}
+
+// DisableAntiEditChat removes the given chat identifiers from scoped anti-edit.
+func (m *Manager) DisableAntiEditChat(ctx context.Context, store command.ModerationStore, chatIDs ...string) (bool, error) {
+	return m.removeScopedChats(ctx, store, SettingAntiEditChats, &m.cfg.AntiEditChats, chatIDs...)
+}
+
+// ClearAntiEditChats removes all per-chat anti-edit entries.
+func (m *Manager) ClearAntiEditChats(ctx context.Context, store command.ModerationStore) error {
+	return m.clearScopedChats(ctx, store, SettingAntiEditChats, &m.cfg.AntiEditChats)
+}
+
+// SetAntiCallEnabled toggles and persists call auto-rejection.
+func (m *Manager) SetAntiCallEnabled(ctx context.Context, store command.ModerationStore, enabled bool) error {
+	val := "0"
+	if enabled {
+		val = "1"
+	}
+	if store != nil {
+		if err := store.SetBotSetting(ctx, SettingAntiCallEnabled, val); err != nil {
+			return err
+		}
+	}
+	m.mu.Lock()
+	m.cfg.AntiCallEnabled = enabled
+	m.mu.Unlock()
+	return nil
+}
+
+// SetAntiCallMessage sets and persists the optional auto-reply sent when rejecting a call.
+func (m *Manager) SetAntiCallMessage(ctx context.Context, store command.ModerationStore, msg string) error {
+	msg = strings.TrimSpace(msg)
+	if store != nil {
+		if err := store.SetBotSetting(ctx, SettingAntiCallMessage, msg); err != nil {
+			return err
+		}
+	}
+	m.mu.Lock()
+	m.cfg.AntiCallMessage = msg
+	m.mu.Unlock()
+	return nil
+}
+
+// EnableAutoVVChat scopes auto-view-once to the given chat identifiers.
+func (m *Manager) EnableAutoVVChat(ctx context.Context, store command.ModerationStore, chatIDs ...string) error {
+	return m.updateScopedChats(ctx, store, SettingAutoVVChats, &m.cfg.AutoVVChats, true, chatIDs...)
+}
+
+// DisableAutoVVChat removes the given chat identifiers from scoped auto-view-once.
+func (m *Manager) DisableAutoVVChat(ctx context.Context, store command.ModerationStore, chatIDs ...string) (bool, error) {
+	return m.removeScopedChats(ctx, store, SettingAutoVVChats, &m.cfg.AutoVVChats, chatIDs...)
+}
+
+// ClearAutoVVChats removes all per-chat auto-view-once entries.
+func (m *Manager) ClearAutoVVChats(ctx context.Context, store command.ModerationStore) error {
+	return m.clearScopedChats(ctx, store, SettingAutoVVChats, &m.cfg.AutoVVChats)
+}
+
+func (m *Manager) updateScopedChats(ctx context.Context, store command.ModerationStore, settingKey string, target *[]string, add bool, chatIDs ...string) error {
+	cleaned := cleanChatIDs(chatIDs)
+	if len(cleaned) == 0 {
+		return fmt.Errorf("missing chat JID")
+	}
+	m.mu.Lock()
+	var updated []string
+	if add {
+		updated = addChatIDs(*target, cleaned...)
+	} else {
+		updated = removeChatIDs(*target, cleaned...)
+	}
+	m.mu.Unlock()
+
+	if err := persistChatList(ctx, store, settingKey, updated); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	*target = updated
+	m.mu.Unlock()
+	return nil
+}
+
+func (m *Manager) removeScopedChats(ctx context.Context, store command.ModerationStore, settingKey string, target *[]string, chatIDs ...string) (bool, error) {
+	cleaned := cleanChatIDs(chatIDs)
+	if len(cleaned) == 0 {
+		return false, nil
+	}
+	m.mu.Lock()
+	if !hasAnyChatID(*target, cleaned...) {
+		m.mu.Unlock()
+		return false, nil
+	}
+	updated := removeChatIDs(*target, cleaned...)
+	m.mu.Unlock()
+
+	if err := persistChatList(ctx, store, settingKey, updated); err != nil {
+		return false, err
+	}
+	m.mu.Lock()
+	*target = updated
+	m.mu.Unlock()
+	return true, nil
+}
+
+func (m *Manager) clearScopedChats(ctx context.Context, store command.ModerationStore, settingKey string, target *[]string) error {
+	if err := persistChatList(ctx, store, settingKey, nil); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	*target = nil
+	m.mu.Unlock()
+	return nil
+}
+
+func persistChatList(ctx context.Context, store command.ModerationStore, settingKey string, chats []string) error {
+	if store == nil {
+		return nil
+	}
+	if len(chats) == 0 {
+		return store.SetBotSetting(ctx, settingKey, "[]")
+	}
+	encoded, err := json.Marshal(chats)
+	if err != nil {
+		return err
+	}
+	return store.SetBotSetting(ctx, settingKey, string(encoded))
+}
+
+func parseChatList(raw string) []string {
+	var parsed []string
+	if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
+		replaced := strings.ReplaceAll(raw, ",", " ")
+		parsed = strings.Fields(replaced)
+	}
+	return cleanChatIDs(parsed)
+}
+
+func cleanChatIDs(ids []string) []string {
+	seen := make(map[string]struct{}, len(ids))
+	var out []string
+	for _, raw := range ids {
+		id := strings.TrimSpace(raw)
+		if id == "" || !strings.Contains(id, "@") {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	return out
+}
+
+func addChatIDs(existing []string, ids ...string) []string {
+	out := append([]string(nil), existing...)
+	for _, id := range ids {
+		if !slices.Contains(out, id) {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+func removeChatIDs(existing []string, ids ...string) []string {
+	var out []string
+	for _, id := range existing {
+		if !slices.Contains(ids, id) {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+func hasAnyChatID(scoped []string, chatIDs ...string) bool {
+	for _, id := range chatIDs {
+		id = strings.TrimSpace(id)
+		if id != "" && slices.Contains(scoped, id) {
+			return true
+		}
+	}
+	return false
+}
+
+func resolveScopedOrGlobal(global string, scoped []string, chatIDs ...string) string {
+	var firstNonEmpty string
+	matched := ""
+	for _, raw := range chatIDs {
+		id := strings.TrimSpace(raw)
+		if id == "" {
+			continue
+		}
+		if firstNonEmpty == "" {
+			firstNonEmpty = id
+		}
+		if matched == "" && slices.Contains(scoped, id) {
+			matched = id
+		}
+	}
+	if matched != "" {
+		if firstNonEmpty != "" {
+			return firstNonEmpty
+		}
+		return matched
+	}
+	if global != "" {
+		return global
+	}
+	return "off"
 }
 
 // SetAutoStatusView sets and persists status auto-viewing.

@@ -39,7 +39,12 @@ func init() {
 		{Name: "leave", Category: "Group (Admins)", Description: "Make the bot leave this group", Handler: leaveGroup},
 		{Name: "link", Aliases: []string{"invite"}, Category: "Group (Admins)", Description: "Get the group invite link", Handler: getInviteLink},
 		{Name: "lock", Category: "Group (Admins)", Description: "Restrict editing group info to admins only", Handler: lockGroup},
-		{Name: "mute", Category: "Group (Admins)", Description: "Restrict group messaging to admins only", Handler: muteGroup},
+		{Name: "mute", Category: "Group (Admins)", Description: "Mute group (or schedule): !mute [duration | in <duration> | cancel]", Handler: muteGroup},
+		{Name: "pin", Aliases: []string{"pinmsg"}, Category: "Group (Admins)", Description: "Pin a replied message in chat: !pin [24h|7d|30d]", Handler: pinMessageCmd},
+		{Name: "unpin", Aliases: []string{"unpinmsg"}, Category: "Group (Admins)", Description: "Unpin a replied pinned message", Handler: unpinMessageCmd},
+		{Name: "poll", Aliases: []string{"createpoll"}, Category: "Group (Members)", Description: "Create a poll: !poll Question | Option 1 | Option 2 [--multi]", Handler: pollCmd},
+		{Name: "joingc", Aliases: []string{"joingroup", "joinlink"}, Category: "Control", Description: "Join a WhatsApp group by invite link or code", Permission: string(command.PermSudo), Handler: joinGroupCmd},
+		{Name: "fullpp", Aliases: []string{"setbotpp", "botpp"}, Category: "Control", Description: "Set full uncropped bot (or group) profile photo: !fullpp [group]", Permission: string(command.PermOwner), Handler: fullPPCmd},
 		{Name: "promote", Category: "Group (Admins)", Description: "Promote member(s) to group admin", Handler: promoteMembers},
 		{Name: "reject", Category: "Group (Admins)", Description: "Reject pending join request(s): all, @mention, or number", Handler: rejectJoinRequests},
 		{Name: "requests", Category: "Group (Admins)", Description: "List pending group join requests", Handler: listJoinRequests},
@@ -392,12 +397,239 @@ func handleParticipantAction(ctx context.Context, msg command.Message, args []st
 	return reply(ctx, command.Reply{Text: fmt.Sprintf(successFmt, len(targets))})
 }
 
-func muteGroup(ctx context.Context, msg command.Message, _ []string, reply command.ReplyFunc) error {
-	return setAnnounce(ctx, msg, reply, true)
+func muteGroup(ctx context.Context, msg command.Message, args []string, reply command.ReplyFunc) error {
+	return handleScheduledAnnounce(ctx, msg, args, reply, true)
 }
 
-func unmuteGroup(ctx context.Context, msg command.Message, _ []string, reply command.ReplyFunc) error {
-	return setAnnounce(ctx, msg, reply, false)
+func unmuteGroup(ctx context.Context, msg command.Message, args []string, reply command.ReplyFunc) error {
+	return handleScheduledAnnounce(ctx, msg, args, reply, false)
+}
+
+func handleScheduledAnnounce(ctx context.Context, msg command.Message, args []string, reply command.ReplyFunc, muteNow bool) error {
+	if len(args) == 0 {
+		return setAnnounce(ctx, msg, reply, muteNow)
+	}
+	if _, ok, err := requireGroupAdmin(ctx, msg, reply, true); !ok || err != nil {
+		return err
+	}
+	schedStore, hasSched := msg.ModerationStore.(command.ScheduledActionStore)
+	if !hasSched {
+		return reply(ctx, command.Reply{Text: "Scheduled group timers are unavailable right now."})
+	}
+
+	first := strings.ToLower(strings.TrimSpace(args[0]))
+	if first == "cancel" || first == "clear" || first == "off" {
+		d1, _ := schedStore.DeleteScheduledAction(ctx, msg.Chat, "mute")
+		d2, _ := schedStore.DeleteScheduledAction(ctx, msg.Chat, "unmute")
+		if d1 || d2 {
+			return reply(ctx, command.Reply{Text: "⏱️ Cancelled scheduled mute/unmute timers for this group."})
+		}
+		return reply(ctx, command.Reply{Text: "No scheduled mute/unmute timers are active in this group."})
+	}
+
+	delayedAction := false
+	durArg := first
+	if first == "in" && len(args) >= 2 {
+		delayedAction = true
+		durArg = strings.TrimSpace(args[1])
+	}
+	dur, err := parseDurationExpr(durArg)
+	if err != nil || dur < 10*time.Second || dur > 30*24*time.Hour {
+		cmdName := "mute"
+		if !muteNow {
+			cmdName = "unmute"
+		}
+		return reply(ctx, command.Reply{Text: fmt.Sprintf("Usage: `%s%s [duration | in <duration> | cancel]` (10s–30d)", botPrefix(), cmdName)})
+	}
+
+	fireAt := time.Now().Add(dur).Unix()
+	if delayedAction {
+		act := "mute"
+		label := "mute"
+		if !muteNow {
+			act = "unmute"
+			label = "unmute"
+		}
+		if err := schedStore.UpsertScheduledAction(ctx, command.ScheduledAction{
+			GroupJID:  msg.Chat,
+			Action:    act,
+			FireAt:    fireAt,
+			CreatedBy: msg.Sender,
+		}); err != nil {
+			return reply(ctx, command.Reply{Text: "Couldn't schedule the group timer."})
+		}
+		return reply(ctx, command.Reply{Text: fmt.Sprintf("⏱️ Scheduled group *%s* in *%s*.", label, formatDurationShort(dur))})
+	}
+
+	if err := msg.GroupService.SetAnnounce(ctx, msg.Chat, muteNow); err != nil {
+		slog.Error("set group announce", "chat", msg.Chat, "error", err)
+		return reply(ctx, command.Reply{Text: "Couldn't update group messaging settings."})
+	}
+	revertAct := "unmute"
+	nowLabel := "muted"
+	revertLabel := "unmuted"
+	if !muteNow {
+		revertAct = "mute"
+		nowLabel = "unmuted"
+		revertLabel = "muted"
+	}
+	if err := schedStore.UpsertScheduledAction(ctx, command.ScheduledAction{
+		GroupJID:  msg.Chat,
+		Action:    revertAct,
+		FireAt:    fireAt,
+		CreatedBy: msg.Sender,
+	}); err != nil {
+		return reply(ctx, command.Reply{Text: fmt.Sprintf("Group %s, but couldn't schedule auto-%s.", nowLabel, revertLabel)})
+	}
+	return reply(ctx, command.Reply{Text: fmt.Sprintf("🔒 Group *%s* — will automatically be *%s* in *%s*.", nowLabel, revertLabel, formatDurationShort(dur))})
+}
+
+func pollCmd(ctx context.Context, msg command.Message, args []string, reply command.ReplyFunc) error {
+	raw := strings.TrimSpace(strings.Join(args, " "))
+	selectable := 1
+	if strings.Contains(raw, "--multi") {
+		selectable = 0
+		raw = strings.TrimSpace(strings.ReplaceAll(raw, "--multi", ""))
+	}
+	if !strings.Contains(raw, "|") {
+		return reply(ctx, command.Reply{
+			Text: fmt.Sprintf("Usage: `%spoll Question | Option 1 | Option 2 [| ...] [--multi]`", botPrefix()),
+		})
+	}
+	parts := strings.Split(raw, "|")
+	cleaned := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if t := strings.TrimSpace(part); t != "" {
+			cleaned = append(cleaned, t)
+		}
+	}
+	if len(cleaned) < 3 {
+		return reply(ctx, command.Reply{Text: "Provide a question and at least 2 options separated by `|`."})
+	}
+	question := cleaned[0]
+	options := cleaned[1:]
+	if len(options) > 12 {
+		options = options[:12]
+	}
+	return reply(ctx, command.Reply{
+		Poll: &command.PollReply{
+			Name:            question,
+			Options:         options,
+			SelectableCount: selectable,
+		},
+	})
+}
+
+func pinMessageCmd(ctx context.Context, msg command.Message, args []string, reply command.ReplyFunc) error {
+	if msg.Group {
+		if _, ok, err := requireGroupAdmin(ctx, msg, reply, false); !ok || err != nil {
+			return err
+		}
+	}
+	if msg.AccountService == nil {
+		return reply(ctx, command.Reply{Text: "Message pinning service is unavailable."})
+	}
+	if strings.TrimSpace(msg.QuotedMessageID) == "" {
+		return reply(ctx, command.Reply{Text: fmt.Sprintf("Reply to any message with `%spin [24h|7d|30d]`.", botPrefix())})
+	}
+	durSec := uint32(7 * 24 * 3600)
+	if len(args) > 0 {
+		switch strings.ToLower(strings.TrimSpace(args[0])) {
+		case "24h", "1d":
+			durSec = 24 * 3600
+		case "7d", "1w":
+			durSec = 7 * 24 * 3600
+		case "30d", "1mo":
+			durSec = 30 * 24 * 3600
+		default:
+			if d, err := parseDurationExpr(args[0]); err == nil && d >= time.Minute && d <= 30*24*time.Hour {
+				durSec = uint32(d.Seconds())
+			} else {
+				return reply(ctx, command.Reply{Text: fmt.Sprintf("Usage: `%spin [24h|7d|30d]`", botPrefix())})
+			}
+		}
+	}
+	if err := msg.AccountService.PinMessage(ctx, msg.Chat, msg.QuotedSender, msg.QuotedMessageID, msg.QuotedFromMe, true, durSec); err != nil {
+		slog.Error("pin message", "chat", msg.Chat, "msg_id", msg.QuotedMessageID, "error", err)
+		return reply(ctx, command.Reply{Text: fmt.Sprintf("Couldn't pin message: %v", err)})
+	}
+	return reply(ctx, command.Reply{Text: fmt.Sprintf("📌 Message pinned for *%s*.", formatDurationShort(time.Duration(durSec)*time.Second))})
+}
+
+func unpinMessageCmd(ctx context.Context, msg command.Message, _ []string, reply command.ReplyFunc) error {
+	if msg.Group {
+		if _, ok, err := requireGroupAdmin(ctx, msg, reply, false); !ok || err != nil {
+			return err
+		}
+	}
+	if msg.AccountService == nil {
+		return reply(ctx, command.Reply{Text: "Message pinning service is unavailable."})
+	}
+	if strings.TrimSpace(msg.QuotedMessageID) == "" {
+		return reply(ctx, command.Reply{Text: fmt.Sprintf("Reply to a pinned message with `%sunpin`.", botPrefix())})
+	}
+	if err := msg.AccountService.PinMessage(ctx, msg.Chat, msg.QuotedSender, msg.QuotedMessageID, msg.QuotedFromMe, false, 0); err != nil {
+		slog.Error("unpin message", "chat", msg.Chat, "msg_id", msg.QuotedMessageID, "error", err)
+		return reply(ctx, command.Reply{Text: fmt.Sprintf("Couldn't unpin message: %v", err)})
+	}
+	return reply(ctx, command.Reply{Text: "📌 Message unpinned."})
+}
+
+func joinGroupCmd(ctx context.Context, msg command.Message, args []string, reply command.ReplyFunc) error {
+	if msg.AccountService == nil {
+		return reply(ctx, command.Reply{Text: "Group join service is unavailable."})
+	}
+	raw := strings.TrimSpace(strings.Join(args, " "))
+	if raw == "" {
+		raw = strings.TrimSpace(msg.QuotedText)
+	}
+	if raw == "" {
+		return reply(ctx, command.Reply{Text: fmt.Sprintf("Usage: `%sjoingc <https://chat.whatsapp.com/... | code>`", botPrefix())})
+	}
+	jid, err := msg.AccountService.JoinGroupByLink(ctx, raw)
+	if err != nil {
+		return reply(ctx, command.Reply{Text: fmt.Sprintf("❌ Couldn't join group: %v", err)})
+	}
+	return reply(ctx, command.Reply{Text: fmt.Sprintf("✅ Joined group `%s`.", jid)})
+}
+
+func fullPPCmd(ctx context.Context, msg command.Message, args []string, reply command.ReplyFunc) error {
+	forGroup := len(args) > 0 && (strings.EqualFold(args[0], "group") || strings.EqualFold(args[0], "gc"))
+	if forGroup {
+		if _, ok, err := requireGroupAdmin(ctx, msg, reply, true); !ok || err != nil {
+			return err
+		}
+	} else if msg.AccountService == nil {
+		return reply(ctx, command.Reply{Text: "Account profile photo service is unavailable."})
+	}
+	src := msg.MediaSource
+	if src == nil {
+		src = msg.QuotedMedia
+	}
+	if src == nil {
+		return reply(ctx, command.Reply{Text: fmt.Sprintf("Attach or reply to an image with `%sfullpp [group]`.", botPrefix())})
+	}
+	att, err := src.Download(ctx)
+	if err != nil || len(att.Data) == 0 {
+		return reply(ctx, command.Reply{Text: "Couldn't download the image."})
+	}
+	if att.Kind != command.MediaImage {
+		return reply(ctx, command.Reply{Text: "Profile photo must be an image."})
+	}
+	squareJPEG, err := makeFullSquareAvatarJPEG(att.Data)
+	if err != nil {
+		return reply(ctx, command.Reply{Text: fmt.Sprintf("Couldn't process image: %v", err)})
+	}
+	if forGroup {
+		if err := msg.GroupService.SetPhoto(ctx, msg.Chat, squareJPEG); err != nil {
+			return reply(ctx, command.Reply{Text: fmt.Sprintf("Couldn't update group photo: %v", err)})
+		}
+		return reply(ctx, command.Reply{Text: "🖼️ Full-frame group photo updated (no crop)."})
+	}
+	if err := msg.AccountService.SetSelfPhoto(ctx, squareJPEG); err != nil {
+		return reply(ctx, command.Reply{Text: fmt.Sprintf("Couldn't update bot profile photo: %v", err)})
+	}
+	return reply(ctx, command.Reply{Text: "🖼️ Full-frame bot profile photo updated (no crop)."})
 }
 
 func setAnnounce(ctx context.Context, msg command.Message, reply command.ReplyFunc, announce bool) error {
@@ -983,6 +1215,58 @@ func normalizeWelcomeBackground(raw []byte) ([]byte, error) {
 	}
 	var out bytes.Buffer
 	if err := jpeg.Encode(&out, img, &jpeg.Options{Quality: 90}); err != nil {
+		return nil, err
+	}
+	return out.Bytes(), nil
+}
+
+func makeFullSquareAvatarJPEG(raw []byte) ([]byte, error) {
+	src, _, err := image.Decode(bytes.NewReader(raw))
+	if err != nil {
+		return nil, err
+	}
+	b := src.Bounds()
+	sw, sh := b.Dx(), b.Dy()
+	if sw <= 0 || sh <= 0 {
+		return nil, fmt.Errorf("empty image")
+	}
+	const size = 640
+	// Cover-crop center square, downscale tiny, and upscale back for a soft ambient blur backdrop.
+	cropSide := sw
+	if sh < cropSide {
+		cropSide = sh
+	}
+	cx := b.Min.X + (sw-cropSide)/2
+	cy := b.Min.Y + (sh-cropSide)/2
+	cropRect := image.Rect(cx, cy, cx+cropSide, cy+cropSide)
+
+	tiny := image.NewRGBA(image.Rect(0, 0, 24, 24))
+	xdraw.BiLinear.Scale(tiny, tiny.Bounds(), src, cropRect, xdraw.Over, nil)
+
+	canvas := image.NewRGBA(image.Rect(0, 0, size, size))
+	xdraw.BiLinear.Scale(canvas, canvas.Bounds(), tiny, tiny.Bounds(), xdraw.Over, nil)
+
+	var fw, fh int
+	if sw >= sh {
+		fw = size
+		fh = sh * size / sw
+	} else {
+		fh = size
+		fw = sw * size / sh
+	}
+	if fw < 1 {
+		fw = 1
+	}
+	if fh < 1 {
+		fh = 1
+	}
+	ox := (size - fw) / 2
+	oy := (size - fh) / 2
+	fgRect := image.Rect(ox, oy, ox+fw, oy+fh)
+	xdraw.CatmullRom.Scale(canvas, fgRect, src, b, xdraw.Over, nil)
+
+	var out bytes.Buffer
+	if err := jpeg.Encode(&out, canvas, &jpeg.Options{Quality: 92}); err != nil {
 		return nil, err
 	}
 	return out.Bytes(), nil

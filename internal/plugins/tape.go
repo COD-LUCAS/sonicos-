@@ -190,7 +190,21 @@ func deliverURLAsTapeDeck(
 	if err != nil {
 		return reply(ctx, command.Reply{Text: fmt.Sprintf("Invalid URL: %v", err)})
 	}
+	delivered, dlErr, sendErr := deliverCandidateAsTapeDeck(ctx, safeURL, opts, fallbackTitle, fallbackArtist, reply)
+	if delivered {
+		return sendErr
+	}
+	return replyDownloadError(ctx, safeURL, dlErr, reply)
+}
 
+func deliverCandidateAsTapeDeck(
+	ctx context.Context,
+	safeURL string,
+	opts parsedTapeArgs,
+	fallbackTitle string,
+	fallbackArtist string,
+	reply command.ReplyFunc,
+) (delivered bool, dlErr error, sendErr error) {
 	var meta *ytdlpMeta
 	if m, merr := probeMedia(ctx, safeURL); merr == nil {
 		meta = m
@@ -204,7 +218,7 @@ func deliverURLAsTapeDeck(
 	}
 	mf, err := downloadOption(ctx, safeURL, audioOpt)
 	if err != nil {
-		return replyDownloadError(ctx, safeURL, err, reply)
+		return false, err, nil
 	}
 	defer mf.Close()
 
@@ -241,7 +255,7 @@ func deliverURLAsTapeDeck(
 	})
 	if derr != nil {
 		slog.Warn("tapedeck build failed", "url", safeURL, "error", derr)
-		return reply(ctx, command.Reply{Text: "Could not encode that audio into a Tape Deck card."})
+		return true, nil, reply(ctx, command.Reply{Text: "Could not encode that audio into a Tape Deck card."})
 	}
 
 	slog.Info("tapedeck: card ready",
@@ -261,9 +275,9 @@ func deliverURLAsTapeDeck(
 	})
 	if cardErr != nil {
 		slog.Warn("tapedeck send failed", "url", safeURL, "error", cardErr)
-		return reply(ctx, command.Reply{Text: "Could not send Tape Deck card right now."})
+		return true, nil, reply(ctx, command.Reply{Text: "Could not send Tape Deck card right now."})
 	}
-	return nil
+	return true, nil, nil
 }
 
 func attachmentExt(att command.Attachment) string {
@@ -379,7 +393,28 @@ func tapeHandler(ctx context.Context, msg command.Message, args []string, reply 
 		if err != nil {
 			return replyDownloadError(ctx, "ytsearch:"+opts.Query, err, reply)
 		}
-		return deliverURLAsTapeDeck(ctx, results[0].URL, opts, results[0].Title, results[0].Channel, reply)
+		var lastErr error
+		var lastURL string
+		for i, res := range results {
+			safeURL, verr := validateMediaURL(ctx, res.URL)
+			if verr != nil {
+				lastErr = verr
+				lastURL = res.URL
+				continue
+			}
+			delivered, derr, sendErr := deliverCandidateAsTapeDeck(ctx, safeURL, opts, res.Title, res.Channel, reply)
+			if delivered {
+				return sendErr
+			}
+			lastErr = derr
+			lastURL = safeURL
+			if shouldFallbackSearchCandidate(derr) && i+1 < len(results) {
+				slog.Warn("tape: candidate failed, trying next search result", "index", i, "url", safeURL, "error", derr)
+				continue
+			}
+			break
+		}
+		return replyDownloadError(ctx, lastURL, lastErr, reply)
 	}
 
 	// Quoted plain text -> emotional TTS inside the Tape Deck.

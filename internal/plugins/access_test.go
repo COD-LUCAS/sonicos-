@@ -313,3 +313,245 @@ func TestBotOffReplyTargetsCurrentGroupAndCanonicalPrefersPN(t *testing.T) {
 		t.Fatalf("expected PN JID from canonicalChatKey, got %q (lastReply=%q)", got, lastReply)
 	}
 }
+
+func TestBotPrivatePublicStatusAndList(t *testing.T) {
+	t.Cleanup(owner.ResetForTest)
+	store := openAccessTestStore(t)
+	ctx := context.Background()
+
+	var lastReply string
+	collect := func(_ context.Context, r command.Reply) error {
+		if r.Text != "" {
+			lastReply = r.Text
+		}
+		return nil
+	}
+
+	grpMsg := command.Message{
+		Chat:            "1203630099@g.us",
+		Group:           true,
+		Sender:          "15550001111@s.whatsapp.net",
+		ModerationStore: store,
+		GroupService: &stubGroupService{
+			joined: []command.GroupInfo{
+				{JID: "1203630099@g.us", Name: "VIP Room"},
+			},
+		},
+	}
+
+	if err := botToggleCmd(ctx, grpMsg, []string{"private"}, collect); err != nil {
+		t.Fatalf("botToggleCmd private: %v", err)
+	}
+	cfg, _ := store.GetGroupConfig(ctx, "1203630099@g.us")
+	if !cfg.SudoOnly {
+		t.Fatalf("expected SudoOnly=true after !bot private, got %+v", cfg)
+	}
+	if !strings.Contains(lastReply, "PRIVATE (Owner & Sudo only)") {
+		t.Fatalf("unexpected !bot private reply: %q", lastReply)
+	}
+
+	if err := botToggleCmd(ctx, grpMsg, []string{"status"}, collect); err != nil {
+		t.Fatalf("botToggleCmd status: %v", err)
+	}
+	if !strings.Contains(lastReply, "Owner & Sudo Only (Private)") {
+		t.Fatalf("expected status to show private access, got:\n%s", lastReply)
+	}
+
+	if err := botToggleCmd(ctx, grpMsg, []string{"list"}, collect); err != nil {
+		t.Fatalf("botToggleCmd list: %v", err)
+	}
+	if !strings.Contains(lastReply, "PRIVATE CHATS") || !strings.Contains(lastReply, "1203630099@g.us") {
+		t.Fatalf("expected private group in !bot list, got:\n%s", lastReply)
+	}
+
+	if err := botToggleCmd(ctx, grpMsg, []string{"public"}, collect); err != nil {
+		t.Fatalf("botToggleCmd public: %v", err)
+	}
+	cfg, _ = store.GetGroupConfig(ctx, "1203630099@g.us")
+	if cfg.SudoOnly {
+		t.Fatalf("expected SudoOnly=false after !bot public, got %+v", cfg)
+	}
+
+	// Remote group JID target
+	if err := botToggleCmd(ctx, grpMsg, []string{"private", "1203630088@g.us"}, collect); err != nil {
+		t.Fatalf("botToggleCmd remote private: %v", err)
+	}
+	remoteCfg, _ := store.GetGroupConfig(ctx, "1203630088@g.us")
+	if !remoteCfg.SudoOnly {
+		t.Fatalf("expected remote SudoOnly=true, got %+v", remoteCfg)
+	}
+	if err := botToggleCmd(ctx, grpMsg, []string{"public", "1203630088@g.us"}, collect); err != nil {
+		t.Fatalf("botToggleCmd remote public: %v", err)
+	}
+	remoteCfg, _ = store.GetGroupConfig(ctx, "1203630088@g.us")
+	if remoteCfg.SudoOnly {
+		t.Fatalf("expected remote SudoOnly=false after public, got %+v", remoteCfg)
+	}
+}
+
+func TestBotGroupStatusShowsPublicPrivateOnOffAndFilters(t *testing.T) {
+	t.Cleanup(owner.ResetForTest)
+	owner.SetMode(owner.ModePublic)
+	store := openAccessTestStore(t)
+	ctx := context.Background()
+
+	reg, err := command.Default()
+	if err != nil {
+		t.Fatalf("command.Default: %v", err)
+	}
+	for _, name := range []string{"botstatus", "groupstatus", "gstatus", "groups"} {
+		cmd, ok := reg.Lookup(name)
+		if !ok {
+			t.Fatalf("expected %q command/alias registered", name)
+		}
+		if cmd.Permission != string(command.PermSudo) {
+			t.Fatalf("expected PermSudo on %q, got %q", name, cmd.Permission)
+		}
+	}
+
+	// Seed groups:
+	// - 1203630001@g.us (Alpha Public): ON + PUBLIC
+	// - 1203630002@g.us (Beta Private): ON + PRIVATE
+	// - 1203630003@g.us (Gamma Off): OFF + PUBLIC
+	// - 1203630004@g.us (Delta Off Private): OFF + PRIVATE
+	// Plus 1 disabled DM.
+	if err := store.SetGroupConfigField(ctx, "1203630002@g.us", "sudo_only", "1"); err != nil {
+		t.Fatalf("set beta private: %v", err)
+	}
+	if err := store.SetGroupConfigField(ctx, "1203630003@g.us", "bot_enabled", "0"); err != nil {
+		t.Fatalf("set gamma off: %v", err)
+	}
+	if err := store.SetGroupConfigField(ctx, "1203630004@g.us", "bot_enabled", "0"); err != nil {
+		t.Fatalf("set delta off: %v", err)
+	}
+	if err := store.SetGroupConfigField(ctx, "1203630004@g.us", "sudo_only", "1"); err != nil {
+		t.Fatalf("set delta private: %v", err)
+	}
+	if err := store.SetGroupConfigField(ctx, "15559990000@s.whatsapp.net", "bot_enabled", "0"); err != nil {
+		t.Fatalf("set DM off: %v", err)
+	}
+
+	var lastReply string
+	collect := func(_ context.Context, r command.Reply) error {
+		if r.Text != "" {
+			lastReply = r.Text
+		}
+		return nil
+	}
+
+	msg := command.Message{
+		Chat:            "1203630001@g.us",
+		Group:           true,
+		Sender:          "15550001111@s.whatsapp.net",
+		ModerationStore: store,
+		GroupService: &stubGroupService{
+			joined: []command.GroupInfo{
+				{JID: "1203630003@g.us", Name: "Gamma Off"},
+				{JID: "1203630002@g.us", Name: "Beta Private"},
+				{JID: "1203630004@g.us", Name: "Delta Off Private"},
+				{JID: "1203630001@g.us", Name: "Alpha Public"},
+			},
+		},
+	}
+
+	if err := botGroupStatusCmd(ctx, msg, nil, collect); err != nil {
+		t.Fatalf("botGroupStatusCmd: %v", err)
+	}
+	for _, want := range []string{
+		"*BOT GROUP STATUS (4 Groups)*",
+		"> *Global Mode:* PUBLIC",
+		"> *Summary:* 🟢 1 Public  ·  🔒 1 Private  ·  🔇 2 Off",
+		"── *🟢 ON · PUBLIC (1)* ──",
+		"> • *Alpha Public* _(this chat)_ — `1203630001@g.us`",
+		"── *🔒 ON · PRIVATE (1)* ──",
+		"> • *Beta Private* — `1203630002@g.us`",
+		"── *🔇 OFF (2)* ──",
+		"> • *Delta Off Private* [PRIVATE] — `1203630004@g.us`",
+		"> • *Gamma Off* — `1203630003@g.us`",
+		"1 disabled/private DM(s)",
+	} {
+		if !strings.Contains(lastReply, want) {
+			t.Fatalf("expected %q in botGroupStatusCmd output, got:\n%s", want, lastReply)
+		}
+	}
+
+	// Filter: public
+	if err := botGroupStatusCmd(ctx, msg, []string{"public"}, collect); err != nil {
+		t.Fatalf("botGroupStatusCmd public: %v", err)
+	}
+	if !strings.Contains(lastReply, "Alpha Public") || strings.Contains(lastReply, "Beta Private") || strings.Contains(lastReply, "Gamma Off") {
+		t.Fatalf("expected only Alpha Public under public filter, got:\n%s", lastReply)
+	}
+
+	// Filter: private (includes both ON·PRIVATE and OFF·PRIVATE)
+	if err := botGroupStatusCmd(ctx, msg, []string{"private"}, collect); err != nil {
+		t.Fatalf("botGroupStatusCmd private: %v", err)
+	}
+	if !strings.Contains(lastReply, "Beta Private") || !strings.Contains(lastReply, "Delta Off Private* [OFF]") || strings.Contains(lastReply, "Alpha Public") {
+		t.Fatalf("unexpected private filter output:\n%s", lastReply)
+	}
+
+	// Filter: on
+	if err := botGroupStatusCmd(ctx, msg, []string{"on"}, collect); err != nil {
+		t.Fatalf("botGroupStatusCmd on: %v", err)
+	}
+	if !strings.Contains(lastReply, "Alpha Public") || !strings.Contains(lastReply, "Beta Private") || strings.Contains(lastReply, "Gamma Off") {
+		t.Fatalf("unexpected on filter output:\n%s", lastReply)
+	}
+
+	// Filter: off
+	if err := botGroupStatusCmd(ctx, msg, []string{"off"}, collect); err != nil {
+		t.Fatalf("botGroupStatusCmd off: %v", err)
+	}
+	if !strings.Contains(lastReply, "Gamma Off") || !strings.Contains(lastReply, "Delta Off Private") || strings.Contains(lastReply, "Alpha Public") {
+		t.Fatalf("unexpected off filter output:\n%s", lastReply)
+	}
+
+	// Search query
+	if err := botGroupStatusCmd(ctx, msg, []string{"beta"}, collect); err != nil {
+		t.Fatalf("botGroupStatusCmd search: %v", err)
+	}
+	if !strings.Contains(lastReply, "Beta Private") || strings.Contains(lastReply, "Alpha Public") {
+		t.Fatalf("unexpected search filter output:\n%s", lastReply)
+	}
+
+	// Global PRIVATE warning banner
+	owner.SetMode(owner.ModePrivate)
+	if err := botGroupStatusCmd(ctx, msg, nil, collect); err != nil {
+		t.Fatalf("botGroupStatusCmd global private: %v", err)
+	}
+	if !strings.Contains(lastReply, "PRIVATE ⚠️ _(overrides public groups)_") || !strings.Contains(lastReply, "overridden by Global PRIVATE") {
+		t.Fatalf("expected global PRIVATE override warning, got:\n%s", lastReply)
+	}
+	owner.SetMode(owner.ModePublic)
+
+	// Delegation via !bot groups, !bot status all, !bot status off
+	if err := botToggleCmd(ctx, msg, []string{"groups"}, collect); err != nil {
+		t.Fatalf("botToggleCmd groups: %v", err)
+	}
+	if !strings.Contains(lastReply, "*BOT GROUP STATUS (4 Groups)*") {
+		t.Fatalf("expected !bot groups to show group status, got:\n%s", lastReply)
+	}
+	if err := botToggleCmd(ctx, msg, []string{"status", "all"}, collect); err != nil {
+		t.Fatalf("botToggleCmd status all: %v", err)
+	}
+	if !strings.Contains(lastReply, "*BOT GROUP STATUS (4 Groups)*") {
+		t.Fatalf("expected !bot status all to show group status, got:\n%s", lastReply)
+	}
+	if err := botToggleCmd(ctx, msg, []string{"status", "off"}, collect); err != nil {
+		t.Fatalf("botToggleCmd status off: %v", err)
+	}
+	if !strings.Contains(lastReply, "*BOT GROUP STATUS — OFF (2/4)*") {
+		t.Fatalf("expected !bot status off to filter OFF groups, got:\n%s", lastReply)
+	}
+
+	// Fallback when GroupService == nil
+	fallbackMsg := msg
+	fallbackMsg.GroupService = nil
+	if err := botGroupStatusCmd(ctx, fallbackMsg, nil, collect); err != nil {
+		t.Fatalf("botGroupStatusCmd fallback: %v", err)
+	}
+	if !strings.Contains(lastReply, "Live joined-group listing is unavailable") || !strings.Contains(lastReply, "1203630002@g.us") {
+		t.Fatalf("expected graceful GroupService==nil fallback, got:\n%s", lastReply)
+	}
+}

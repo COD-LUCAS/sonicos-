@@ -60,17 +60,24 @@ func init() {
 			Handler:     listBannedStickersCmd,
 		},
 		{
+			Name:        "warn",
+			Aliases:     []string{"strike"},
+			Category:    "Group (Admins)",
+			Description: "Warn a member (auto-kicks at warnlimit): !warn @user [reason]",
+			Handler:     warnMemberCmd,
+		},
+		{
 			Name:        "warnings",
 			Aliases:     []string{"warns", "strikes"},
 			Category:    "Group (Admins)",
-			Description: "Check a member's sticker warning count",
+			Description: "Check a member's warning count",
 			Handler:     warningsCmd,
 		},
 		{
 			Name:        "resetwarns",
 			Aliases:     []string{"clearwarns", "unwarn"},
 			Category:    "Group (Admins)",
-			Description: "Reset a member's sticker warnings to 0",
+			Description: "Reset a member's warnings to 0",
 			Handler:     resetWarningsCmd,
 		},
 		{
@@ -128,6 +135,32 @@ func init() {
 			Handler:     antiRaidCmd,
 		},
 		{
+			Name:        "antitag",
+			Aliases:     []string{"antimasstag"},
+			Category:    "Group (Admins)",
+			Description: "Block mass mentions by non-admins: on|off|status|limit <2-100>|mode warn|delete|kick",
+			Handler:     antiTagCmd,
+		},
+		{
+			Name:        "antiforeign",
+			Aliases:     []string{"foreignguard", "countryguard"},
+			Category:    "Group (Admins)",
+			Description: "Allow only specific country codes on join: on|off|status|allow|del|list",
+			Handler:     antiForeignCmd,
+		},
+		{
+			Name:        "antidemote",
+			Category:    "Group (Admins)",
+			Description: "Revert unauthorized admin demotions: on or off",
+			Handler:     antiDemoteCmd,
+		},
+		{
+			Name:        "antipromote",
+			Category:    "Group (Admins)",
+			Description: "Revert unauthorized member promotions: on or off",
+			Handler:     antiPromoteCmd,
+		},
+		{
 			Name:        "shields",
 			Aliases:     []string{"shieldstatus"},
 			Category:    "Group (Admins)",
@@ -167,7 +200,7 @@ func watchBannedStickers(ctx context.Context, msg command.Message, reply command
 		slog.Warn("load group shields", "chat", msg.Chat, "error", err)
 		return nil
 	}
-	if !shields.AntiLoud && !shields.AntiLink && !shields.AntiWord && !shields.AntiStatus && !shields.AntiSpam && !shields.AntiStickerFlood {
+	if !shields.AntiLoud && !shields.AntiLink && !shields.AntiWord && !shields.AntiStatus && !shields.AntiSpam && !shields.AntiStickerFlood && !shields.AntiTag {
 		return nil
 	}
 	if msg.GroupService == nil {
@@ -203,6 +236,20 @@ func watchBannedStickers(ctx context.Context, msg command.Message, reply command
 			mode = "delete"
 		}
 		return applyShieldViolation(ctx, msg, userID, "posted a group status mention", mode, "status_warn", warnLimit, botIsAdmin, reply)
+	}
+
+	if shields.AntiTag {
+		tagLimit := shields.AntiTagLimit
+		if tagLimit < 2 {
+			tagLimit = 10
+		}
+		if len(msg.MentionedJIDs) >= tagLimit {
+			mode := shields.AntiTagMode
+			if mode == "" {
+				mode = "warn"
+			}
+			return applyShieldViolation(ctx, msg, userID, fmt.Sprintf("mass-tagged %d members", len(msg.MentionedJIDs)), mode, "tag_warn", warnLimit, botIsAdmin, reply)
+		}
 	}
 
 	if shields.AntiLink && msg.Text != "" {
@@ -1275,6 +1322,243 @@ func antiRaidCmd(ctx context.Context, msg command.Message, args []string, reply 
 	return toggleShieldCmd(ctx, msg, args, reply, "anti_raid", "antiraid", "Anti-Raid shield")
 }
 
+func antiDemoteCmd(ctx context.Context, msg command.Message, args []string, reply command.ReplyFunc) error {
+	return toggleShieldCmd(ctx, msg, args, reply, "anti_demote", "antidemote", "Anti-Demote guard")
+}
+
+func antiPromoteCmd(ctx context.Context, msg command.Message, args []string, reply command.ReplyFunc) error {
+	return toggleShieldCmd(ctx, msg, args, reply, "anti_promote", "antipromote", "Anti-Promote guard")
+}
+
+func warnMemberCmd(ctx context.Context, msg command.Message, args []string, reply command.ReplyFunc) error {
+	info, ok, err := requireGroupAdmin(ctx, msg, reply, false)
+	if !ok || err != nil {
+		return err
+	}
+	if msg.ModerationStore == nil {
+		return reply(ctx, command.Reply{Text: "Moderation storage is unavailable right now."})
+	}
+	var targetJID string
+	var reasonParts []string
+	if len(msg.MentionedJIDs) > 0 {
+		targetJID = msg.MentionedJIDs[0]
+		for _, a := range args {
+			if strings.HasPrefix(strings.TrimSpace(a), "@") {
+				continue
+			}
+			reasonParts = append(reasonParts, a)
+		}
+	} else if msg.QuotedSender != "" {
+		targetJID = msg.QuotedSender
+		reasonParts = args
+	} else if len(args) > 0 {
+		digits := strings.Map(func(r rune) rune {
+			if r >= '0' && r <= '9' {
+				return r
+			}
+			return -1
+		}, args[0])
+		if len(digits) >= 7 {
+			targetJID = digits + "@s.whatsapp.net"
+			reasonParts = args[1:]
+		}
+	}
+	if targetJID == "" {
+		return reply(ctx, command.Reply{Text: fmt.Sprintf("Usage: `%swarn @user [reason]` (or reply to a message)", botPrefix())})
+	}
+	userID := jidUser(targetJID)
+	if userID == "" {
+		return reply(ctx, command.Reply{Text: "Could not resolve that target user."})
+	}
+	if info.BotJID != "" && userID == jidUser(info.BotJID) {
+		return reply(ctx, command.Reply{Text: "I cannot warn myself."})
+	}
+	if owner.IsAuthorized(false, targetJID, "") || isParticipantAdmin(info, targetJID) {
+		return reply(ctx, command.Reply{Text: "Cannot warn group admins or bot owners."})
+	}
+	reason := strings.TrimSpace(strings.Join(reasonParts, " "))
+	warnLimit := maxStickerStrikes
+	if shields, serr := msg.ModerationStore.GetShields(ctx, msg.Chat); serr == nil {
+		warnLimit = effectiveWarnLimit(shields)
+	}
+	strikes, err := msg.ModerationStore.AddStrike(ctx, msg.Chat, userID)
+	if err != nil {
+		return reply(ctx, command.Reply{Text: "Failed to record warning."})
+	}
+	reasonSuffix := ""
+	if reason != "" {
+		reasonSuffix = fmt.Sprintf("\nReason: _%s_", reason)
+	}
+	if strikes >= warnLimit {
+		if !isBotAdmin(info) {
+			return reply(ctx, command.Reply{
+				Text:     fmt.Sprintf("⚠️ @%s reached *%d/%d* warnings!%s\n_(Make bot admin to auto-remove at limit.)_", userID, strikes, warnLimit, reasonSuffix),
+				Mentions: []string{targetJID},
+			})
+		}
+		if err := reply(ctx, command.Reply{
+			Text:     fmt.Sprintf("🚫 @%s reached *%d/%d* warnings — removing from the group.%s", userID, strikes, warnLimit, reasonSuffix),
+			Mentions: []string{targetJID},
+		}); err != nil {
+			return err
+		}
+		if err := msg.GroupService.UpdateParticipants(ctx, msg.Chat, []string{targetJID}, command.ParticipantRemove); err != nil {
+			return reply(ctx, command.Reply{Text: fmt.Sprintf("Warn recorded (%d/%d), but couldn't remove user: %v", strikes, warnLimit, err)})
+		}
+		_ = msg.ModerationStore.ResetStrikes(ctx, msg.Chat, userID)
+		return nil
+	}
+	return reply(ctx, command.Reply{
+		Text:     fmt.Sprintf("⚠️ @%s has been warned (*%d/%d*).%s", userID, strikes, warnLimit, reasonSuffix),
+		Mentions: []string{targetJID},
+	})
+}
+
+func antiTagCmd(ctx context.Context, msg command.Message, args []string, reply command.ReplyFunc) error {
+	if _, ok, err := requireGroupAdmin(ctx, msg, reply, false); !ok || err != nil {
+		return err
+	}
+	if msg.ModerationStore == nil {
+		return reply(ctx, command.Reply{Text: "Moderation storage is unavailable right now."})
+	}
+	p := botPrefix()
+	if len(args) == 0 || strings.EqualFold(args[0], "status") {
+		s, err := msg.ModerationStore.GetShields(ctx, msg.Chat)
+		if err != nil {
+			return reply(ctx, command.Reply{Text: "Couldn't load anti-tag settings."})
+		}
+		lim := s.AntiTagLimit
+		if lim < 2 {
+			lim = 10
+		}
+		mode := s.AntiTagMode
+		if mode == "" {
+			mode = "warn"
+		}
+		return reply(ctx, command.Reply{
+			Text: fmt.Sprintf(
+				"🏷️ *Anti-Tag Shield*\n> Status: *%s*\n> Mention Limit: *%d*\n> Mode: *%s*\n\nUsage:\n• `%[4]santitag on|off`\n• `%[4]santitag limit <2-100>`\n• `%[4]santitag mode warn|delete|kick`",
+				boolLabel(s.AntiTag, "ON", "OFF"), lim, mode, p,
+			),
+		})
+	}
+	sub := strings.ToLower(strings.TrimSpace(args[0]))
+	switch sub {
+	case "on", "enable", "true":
+		if err := msg.ModerationStore.SetShield(ctx, msg.Chat, "anti_tag", "1"); err != nil {
+			return reply(ctx, command.Reply{Text: "Couldn't update Anti-Tag setting."})
+		}
+		return reply(ctx, command.Reply{Text: "🏷️ *Anti-Tag* turned *ON*."})
+	case "off", "disable", "false":
+		if err := msg.ModerationStore.SetShield(ctx, msg.Chat, "anti_tag", "0"); err != nil {
+			return reply(ctx, command.Reply{Text: "Couldn't update Anti-Tag setting."})
+		}
+		return reply(ctx, command.Reply{Text: "🏷️ *Anti-Tag* turned *OFF*."})
+	case "limit", "max":
+		if len(args) < 2 {
+			return reply(ctx, command.Reply{Text: fmt.Sprintf("Usage: `%santitag limit <2-100>`", p)})
+		}
+		n, err := strconv.Atoi(strings.TrimSpace(args[1]))
+		if err != nil || n < 2 || n > 100 {
+			return reply(ctx, command.Reply{Text: "Mention limit must be between 2 and 100."})
+		}
+		if err := msg.ModerationStore.SetShield(ctx, msg.Chat, "anti_tag_limit", strconv.Itoa(n)); err != nil {
+			return reply(ctx, command.Reply{Text: "Couldn't update Anti-Tag limit."})
+		}
+		return reply(ctx, command.Reply{Text: fmt.Sprintf("🏷️ Anti-Tag mention limit set to *%d*.", n)})
+	case "mode":
+		if len(args) < 2 {
+			return reply(ctx, command.Reply{Text: fmt.Sprintf("Usage: `%santitag mode <warn|delete|kick>`", p)})
+		}
+		m := strings.ToLower(strings.TrimSpace(args[1]))
+		if m != "warn" && m != "delete" && m != "kick" {
+			return reply(ctx, command.Reply{Text: "Mode must be `warn`, `delete`, or `kick`."})
+		}
+		if err := msg.ModerationStore.SetShield(ctx, msg.Chat, "anti_tag_mode", m); err != nil {
+			return reply(ctx, command.Reply{Text: "Couldn't update Anti-Tag mode."})
+		}
+		return reply(ctx, command.Reply{Text: fmt.Sprintf("🏷️ Anti-Tag mode set to *%s*.", m)})
+	default:
+		return reply(ctx, command.Reply{Text: fmt.Sprintf("Usage: `%santitag <on|off|status|limit <n>|mode warn|delete|kick>`", p)})
+	}
+}
+
+func antiForeignCmd(ctx context.Context, msg command.Message, args []string, reply command.ReplyFunc) error {
+	if _, ok, err := requireGroupAdmin(ctx, msg, reply, false); !ok || err != nil {
+		return err
+	}
+	if msg.ModerationStore == nil {
+		return reply(ctx, command.Reply{Text: "Moderation storage is unavailable right now."})
+	}
+	p := botPrefix()
+	s, err := msg.ModerationStore.GetShields(ctx, msg.Chat)
+	if err != nil {
+		return reply(ctx, command.Reply{Text: "Couldn't load Anti-Foreign settings."})
+	}
+	if len(args) == 0 || strings.EqualFold(args[0], "status") || strings.EqualFold(args[0], "list") {
+		codes := "_none configured_"
+		if len(s.AntiForeignAllow) > 0 {
+			codes = "+" + strings.Join(s.AntiForeignAllow, ", +")
+		}
+		return reply(ctx, command.Reply{
+			Text: fmt.Sprintf(
+				"🌍 *Anti-Foreign Guard*\n> Status: *%s*\n> Allowed Country Codes: %s\n\nUsage:\n• `%[3]santiforeign allow <codes...>` (e.g. `1 44 91`)\n• `%[3]santiforeign del <codes...>`\n• `%[3]santiforeign on|off`",
+				boolLabel(s.AntiForeign, "ON", "OFF"), codes, p,
+			),
+		})
+	}
+	normCode := func(raw string) string {
+		return strings.Map(func(r rune) rune {
+			if r >= '0' && r <= '9' {
+				return r
+			}
+			return -1
+		}, raw)
+	}
+	sub := strings.ToLower(strings.TrimSpace(args[0]))
+	switch sub {
+	case "on", "enable", "true":
+		if len(s.AntiForeignAllow) == 0 {
+			return reply(ctx, command.Reply{Text: fmt.Sprintf("Add at least one allowed country code first: `%santiforeign allow 1 91`", p)})
+		}
+		if err := msg.ModerationStore.SetShield(ctx, msg.Chat, "anti_foreign", "1"); err != nil {
+			return reply(ctx, command.Reply{Text: "Couldn't update Anti-Foreign setting."})
+		}
+		return reply(ctx, command.Reply{Text: fmt.Sprintf("🌍 *Anti-Foreign* turned *ON* (allowed: +%s).", strings.Join(s.AntiForeignAllow, ", +"))})
+	case "off", "disable", "false":
+		if err := msg.ModerationStore.SetShield(ctx, msg.Chat, "anti_foreign", "0"); err != nil {
+			return reply(ctx, command.Reply{Text: "Couldn't update Anti-Foreign setting."})
+		}
+		return reply(ctx, command.Reply{Text: "🌍 *Anti-Foreign* turned *OFF*."})
+	case "allow", "add":
+		tokens := parseNormalizedCSVTokens(args[1:], normCode)
+		if len(tokens) == 0 {
+			return reply(ctx, command.Reply{Text: fmt.Sprintf("Usage: `%santiforeign allow <country_codes...>` (e.g. `1 44 91`)", p)})
+		}
+		merged := mergeUniqueTokens(s.AntiForeignAllow, tokens)
+		if err := msg.ModerationStore.SetShield(ctx, msg.Chat, "anti_foreign_allow", strings.Join(merged, ",")); err != nil {
+			return reply(ctx, command.Reply{Text: "Couldn't save allowed country codes."})
+		}
+		return reply(ctx, command.Reply{Text: fmt.Sprintf("🌍 Allowed country codes: +%s", strings.Join(merged, ", +"))})
+	case "del", "remove", "rm":
+		tokens := parseNormalizedCSVTokens(args[1:], normCode)
+		if len(tokens) == 0 {
+			return reply(ctx, command.Reply{Text: fmt.Sprintf("Usage: `%santiforeign del <country_codes...>`", p)})
+		}
+		remaining := removeTokens(s.AntiForeignAllow, tokens)
+		if err := msg.ModerationStore.SetShield(ctx, msg.Chat, "anti_foreign_allow", strings.Join(remaining, ",")); err != nil {
+			return reply(ctx, command.Reply{Text: "Couldn't update allowed country codes."})
+		}
+		if len(remaining) == 0 {
+			_ = msg.ModerationStore.SetShield(ctx, msg.Chat, "anti_foreign", "0")
+			return reply(ctx, command.Reply{Text: "🌍 Cleared all country codes and turned Anti-Foreign *OFF*."})
+		}
+		return reply(ctx, command.Reply{Text: fmt.Sprintf("🌍 Remaining country codes: +%s", strings.Join(remaining, ", +"))})
+	default:
+		return reply(ctx, command.Reply{Text: fmt.Sprintf("Usage: `%santiforeign <on|off|status|allow <codes...>|del <codes...>>`", p)})
+	}
+}
+
 func toggleShieldCmd(ctx context.Context, msg command.Message, args []string, reply command.ReplyFunc, field, cmdName, label string) error {
 	if _, ok, err := requireGroupAdmin(ctx, msg, reply, false); !ok || err != nil {
 		return err
@@ -1315,6 +1599,14 @@ func shieldsStatusCmd(ctx context.Context, msg command.Message, _ []string, repl
 	if err != nil {
 		return reply(ctx, command.Reply{Text: "Couldn't load group shield settings."})
 	}
+	tagLim := s.AntiTagLimit
+	if tagLim < 2 {
+		tagLim = 10
+	}
+	tagMode := s.AntiTagMode
+	if tagMode == "" {
+		tagMode = "warn"
+	}
 	return reply(ctx, command.Reply{
 		Text: fmt.Sprintf(
 			"*GROUP SHIELDS*\n%s\n\n"+
@@ -1322,6 +1614,9 @@ func shieldsStatusCmd(ctx context.Context, msg command.Message, _ []string, repl
 				"> *Anti-Link:* %s _(mode: %s · allow: %d · block: %d)_\n"+
 				"> *Anti-Word:* %s _(mode: %s · words: %d · preset: %s)_\n"+
 				"> *Anti-Status:* %s _(mode: %s)_\n"+
+				"> *Anti-Tag:* %s _(limit: %d · mode: %s)_\n"+
+				"> *Anti-Foreign:* %s _(codes: %d)_\n"+
+				"> *Anti-Demote:* %s · *Anti-Promote:* %s\n"+
 				"> *Anti-Spam:* %s (>%d msgs/%ds)\n"+
 				"> *Sticker Flood:* %s (>%d stk/%ds)\n"+
 				"> *Anti-Raid:* %s (≥5 joins/10s)\n"+
@@ -1332,6 +1627,9 @@ func shieldsStatusCmd(ctx context.Context, msg command.Message, _ []string, repl
 			boolLabel(s.AntiLink, "ON", "OFF"), s.AntiLinkMode, len(s.AntiLinkAllow), len(s.AntiLinkBlock),
 			boolLabel(s.AntiWord, "ON", "OFF"), s.AntiWordMode, len(s.AntiWordList), boolLabel(s.AntiWordPreset, "ON", "OFF"),
 			boolLabel(s.AntiStatus, "ON", "OFF"), s.AntiStatusMode,
+			boolLabel(s.AntiTag, "ON", "OFF"), tagLim, tagMode,
+			boolLabel(s.AntiForeign, "ON", "OFF"), len(s.AntiForeignAllow),
+			boolLabel(s.AntiDemote, "ON", "OFF"), boolLabel(s.AntiPromote, "ON", "OFF"),
 			boolLabel(s.AntiSpam, "ON", "OFF"), spamMessageLimit, floodWindowSeconds,
 			boolLabel(s.AntiStickerFlood, "ON", "OFF"), floodStickerLimit, floodWindowSeconds,
 			boolLabel(s.AntiRaid, "ON", "OFF"),

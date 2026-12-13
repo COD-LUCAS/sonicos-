@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -158,6 +159,9 @@ type settingsRequest struct {
 	GroqAPIKey       *string   `json:"groq_api_key,omitempty"`
 	ElevenLabsAPIKey *string   `json:"elevenlabs_api_key,omitempty"`
 	AntiDeleteTarget *string   `json:"antidelete_target,omitempty"`
+	AntiEditTarget   *string   `json:"antiedit_target,omitempty"`
+	AntiCallEnabled  *bool     `json:"anticall_enabled,omitempty"`
+	AntiCallMessage  *string   `json:"anticall_message,omitempty"`
 	AutoVVTarget     *string   `json:"autovv_target,omitempty"`
 	AutoStatusView   *bool     `json:"autostatus_view,omitempty"`
 	AutoStatusLike   *bool     `json:"autostatus_like,omitempty"`
@@ -184,6 +188,9 @@ type settingsResponse struct {
 	GroqConfigured       bool     `json:"groq_configured"`
 	ElevenLabsConfigured bool     `json:"elevenlabs_configured"`
 	AntiDeleteTarget     string   `json:"antidelete_target"`
+	AntiEditTarget       string   `json:"antiedit_target"`
+	AntiCallEnabled      bool     `json:"anticall_enabled"`
+	AntiCallMessage      string   `json:"anticall_message"`
 	AutoVVTarget         string   `json:"autovv_target"`
 	AutoStatusView       bool     `json:"autostatus_view"`
 	AutoStatusLike       bool     `json:"autostatus_like"`
@@ -212,6 +219,7 @@ type groupResponse struct {
 	WelcomeEnabled    bool         `json:"welcome_enabled"`
 	ModerationEnabled bool         `json:"moderation_enabled"`
 	AdminOnlyCommands bool         `json:"admin_only_commands"`
+	SudoOnly          bool         `json:"sudo_only"`
 	WelcomeMessage    string       `json:"welcome_message"`
 	DisabledCommands  []string     `json:"disabled_commands"`
 	AntiLink          bool         `json:"anti_link"`
@@ -220,6 +228,14 @@ type groupResponse struct {
 	AntiWordMode      string       `json:"anti_word_mode"`
 	AntiStatus        bool         `json:"anti_status"`
 	AntiStatusMode    string       `json:"anti_status_mode"`
+	AntiTag           bool         `json:"anti_tag"`
+	AntiTagLimit      int          `json:"anti_tag_limit"`
+	AntiTagMode       string       `json:"anti_tag_mode"`
+	AntiForeign       bool         `json:"anti_foreign"`
+	AntiForeignAllow  []string     `json:"anti_foreign_allow"`
+	AntiDemote        bool         `json:"anti_demote"`
+	AntiPromote       bool         `json:"anti_promote"`
+	TopDigest         string       `json:"top_digest"`
 	WarnLimit         int          `json:"warn_limit"`
 	AutoDL            bool         `json:"auto_dl"`
 	AIChatEnabled     bool         `json:"ai_chat_enabled"`
@@ -236,6 +252,7 @@ type groupPatchRequest struct {
 	WelcomeEnabled    *bool    `json:"welcome_enabled,omitempty"`
 	ModerationEnabled *bool    `json:"moderation_enabled,omitempty"`
 	AdminOnlyCommands *bool    `json:"admin_only_commands,omitempty"`
+	SudoOnly          *bool    `json:"sudo_only,omitempty"`
 	WelcomeMessage    *string  `json:"welcome_message,omitempty"`
 	DisabledCommands  []string `json:"disabled_commands,omitempty"`
 	AntiLink          *bool    `json:"anti_link,omitempty"`
@@ -244,6 +261,14 @@ type groupPatchRequest struct {
 	AntiWordMode      *string  `json:"anti_word_mode,omitempty"`
 	AntiStatus        *bool    `json:"anti_status,omitempty"`
 	AntiStatusMode    *string  `json:"anti_status_mode,omitempty"`
+	AntiTag           *bool    `json:"anti_tag,omitempty"`
+	AntiTagLimit      *int     `json:"anti_tag_limit,omitempty"`
+	AntiTagMode       *string  `json:"anti_tag_mode,omitempty"`
+	AntiForeign       *bool    `json:"anti_foreign,omitempty"`
+	AntiForeignAllow  []string `json:"anti_foreign_allow,omitempty"`
+	AntiDemote        *bool    `json:"anti_demote,omitempty"`
+	AntiPromote       *bool    `json:"anti_promote,omitempty"`
+	TopDigest         *string  `json:"top_digest,omitempty"`
 	WarnLimit         *int     `json:"warn_limit,omitempty"`
 	AutoDL            *bool    `json:"auto_dl,omitempty"`
 	AIChatEnabled     *bool    `json:"ai_chat_enabled,omitempty"`
@@ -1088,6 +1113,9 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 			GroqConfigured:       aiSt.GroqConfigured,
 			ElevenLabsConfigured: aiSt.ElevenLabsConfigured,
 			AntiDeleteTarget:     privCfg.AntiDeleteTarget,
+			AntiEditTarget:       privCfg.AntiEditTarget,
+			AntiCallEnabled:      privCfg.AntiCallEnabled,
+			AntiCallMessage:      privCfg.AntiCallMessage,
 			AutoVVTarget:         privCfg.AutoVVTarget,
 			AutoStatusView:       privCfg.AutoStatusView,
 			AutoStatusLike:       privCfg.AutoStatusLike,
@@ -1193,6 +1221,24 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
+		if req.AntiEditTarget != nil {
+			if _, err := privMgr.SetAntiEditTarget(ctx, s.modStore, *req.AntiEditTarget); err != nil {
+				s.writeError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+		}
+		if req.AntiCallEnabled != nil {
+			if err := privMgr.SetAntiCallEnabled(ctx, s.modStore, *req.AntiCallEnabled); err != nil {
+				s.writeError(w, http.StatusInternalServerError, "failed to save anticall enabled")
+				return
+			}
+		}
+		if req.AntiCallMessage != nil {
+			if err := privMgr.SetAntiCallMessage(ctx, s.modStore, *req.AntiCallMessage); err != nil {
+				s.writeError(w, http.StatusInternalServerError, "failed to save anticall message")
+				return
+			}
+		}
 		if req.AutoVVTarget != nil {
 			if _, err := privMgr.SetAutoVVTarget(ctx, s.modStore, *req.AutoVVTarget); err != nil {
 				s.writeError(w, http.StatusBadRequest, err.Error())
@@ -1239,6 +1285,133 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		s.audit.Record("administrative", "info", "admin", "bot-settings", "settings_updated", "success", audit.ClientIP(r), "dashboard settings updated", map[string]any{"maintenance": req.Maintenance, "bot_mode": owner.Mode()})
 		s.broadcast("activity", map[string]string{"type": "administrative"})
 		s.json(w, http.StatusOK, map[string]string{"ok": "true"})
+	default:
+		s.writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+	}
+}
+
+func splitGroupFAQPath(rest string) (groupID, faqID string, ok bool) {
+	if idx := strings.Index(rest, "/faq"); idx > 0 {
+		groupID = rest[:idx]
+		tail := rest[idx+len("/faq"):]
+		if tail == "" {
+			return groupID, "", true
+		}
+		if strings.HasPrefix(tail, "/") {
+			return groupID, strings.TrimPrefix(tail, "/"), true
+		}
+	}
+	return "", "", false
+}
+
+type faqCreateRequest struct {
+	TriggerType string   `json:"trigger_type"`
+	Pattern     string   `json:"pattern"`
+	Aliases     []string `json:"aliases"`
+	Response    string   `json:"response"`
+}
+
+func (s *Server) handleGroupFAQ(w http.ResponseWriter, r *http.Request, groupID, faqID string) {
+	faqStore, ok := s.modStore.(command.FAQStore)
+	if !ok {
+		s.writeError(w, http.StatusServiceUnavailable, "FAQ storage unavailable")
+		return
+	}
+	ctx := r.Context()
+	switch r.Method {
+	case http.MethodGet:
+		if faqID != "" {
+			s.writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		items, err := faqStore.ListFAQ(ctx, groupID)
+		if err != nil {
+			s.writeError(w, http.StatusInternalServerError, "failed to load FAQ triggers")
+			return
+		}
+		if items == nil {
+			items = []command.FAQTrigger{}
+		}
+		s.json(w, http.StatusOK, map[string]any{"items": items})
+
+	case http.MethodPost:
+		if faqID != "" {
+			s.writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		var req faqCreateRequest
+		if err := s.readJSON(w, r, &req); err != nil {
+			s.writeError(w, http.StatusBadRequest, "invalid JSON")
+			return
+		}
+		tt := strings.ToLower(strings.TrimSpace(req.TriggerType))
+		if tt == "" {
+			tt = "keyword"
+		}
+		if tt != "keyword" && tt != "regex" {
+			s.writeError(w, http.StatusBadRequest, "trigger_type must be keyword or regex")
+			return
+		}
+		pat := strings.TrimSpace(req.Pattern)
+		respText := strings.TrimSpace(req.Response)
+		if pat == "" || respText == "" {
+			s.writeError(w, http.StatusBadRequest, "pattern and response are required")
+			return
+		}
+		if tt == "regex" {
+			if len(pat) > 200 {
+				s.writeError(w, http.StatusBadRequest, "regex pattern too long")
+				return
+			}
+			if _, err := regexp.Compile(pat); err != nil {
+				s.writeError(w, http.StatusBadRequest, "invalid regex: "+err.Error())
+				return
+			}
+		} else {
+			pat = strings.ToLower(pat)
+		}
+		var cleanAliases []string
+		for _, a := range req.Aliases {
+			if t := strings.ToLower(strings.TrimSpace(a)); t != "" {
+				cleanAliases = append(cleanAliases, t)
+			}
+		}
+		var b [4]byte
+		_, _ = rand.Read(b[:])
+		item := command.FAQTrigger{
+			ID:          hex.EncodeToString(b[:]),
+			GroupJID:    groupID,
+			TriggerType: tt,
+			Pattern:     pat,
+			Aliases:     cleanAliases,
+			Response:    respText,
+			CreatedBy:   "dashboard",
+			CreatedAt:   time.Now().Unix(),
+		}
+		if err := faqStore.AddFAQ(ctx, item); err != nil {
+			s.writeError(w, http.StatusInternalServerError, "failed to save FAQ trigger")
+			return
+		}
+		s.audit.Record("administrative", "info", "admin", "group:"+groupID, "faq_added", "success", audit.ClientIP(r), "added FAQ trigger "+item.Pattern, nil)
+		s.json(w, http.StatusCreated, item)
+
+	case http.MethodDelete:
+		if faqID == "" {
+			s.writeError(w, http.StatusBadRequest, "faq id required")
+			return
+		}
+		deleted, err := faqStore.DeleteFAQ(ctx, groupID, faqID)
+		if err != nil {
+			s.writeError(w, http.StatusInternalServerError, "failed to delete FAQ trigger")
+			return
+		}
+		if !deleted {
+			s.writeError(w, http.StatusNotFound, "FAQ trigger not found")
+			return
+		}
+		s.audit.Record("administrative", "info", "admin", "group:"+groupID, "faq_deleted", "success", audit.ClientIP(r), "deleted FAQ trigger "+faqID, nil)
+		s.json(w, http.StatusOK, map[string]any{"ok": true, "id": faqID})
+
 	default:
 		s.writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 	}
@@ -1467,6 +1640,7 @@ func (s *Server) buildGroupResponse(ctx context.Context, g whatsapp.GroupInfo, u
 			resp.BotEnabled = cfg.BotEnabled
 			resp.ModerationEnabled = cfg.ModerationEnabled
 			resp.AdminOnlyCommands = cfg.AdminOnlyCommands
+			resp.SudoOnly = cfg.SudoOnly
 			if len(cfg.DisabledCommands) > 0 {
 				resp.DisabledCommands = append(resp.DisabledCommands, cfg.DisabledCommands...)
 			}
@@ -1478,10 +1652,30 @@ func (s *Server) buildGroupResponse(ctx context.Context, g whatsapp.GroupInfo, u
 			resp.AntiWordMode = sh.AntiWordMode
 			resp.AntiStatus = sh.AntiStatus
 			resp.AntiStatusMode = sh.AntiStatusMode
+			resp.AntiTag = sh.AntiTag
+			resp.AntiTagLimit = sh.AntiTagLimit
+			resp.AntiTagMode = sh.AntiTagMode
+			resp.AntiForeign = sh.AntiForeign
+			resp.AntiForeignAllow = nonNilStrings(sh.AntiForeignAllow)
+			resp.AntiDemote = sh.AntiDemote
+			resp.AntiPromote = sh.AntiPromote
+			resp.TopDigest = sh.TopDigest
 			resp.WarnLimit = sh.WarnLimit
 			resp.AutoDL = sh.AutoDL
 			resp.AIChatEnabled = sh.AIChatEnabled
 		}
+	}
+	if resp.AntiForeignAllow == nil {
+		resp.AntiForeignAllow = []string{}
+	}
+	if resp.AntiTagLimit < 2 {
+		resp.AntiTagLimit = 10
+	}
+	if resp.AntiTagMode == "" {
+		resp.AntiTagMode = "warn"
+	}
+	if resp.TopDigest == "" {
+		resp.TopDigest = "off"
 	}
 	if resp.AntiLinkMode == "" {
 		resp.AntiLinkMode = "warn"
@@ -1566,6 +1760,11 @@ func (s *Server) handleGroup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if groupID, faqSub, isFAQ := splitGroupFAQPath(id); isFAQ {
+		s.handleGroupFAQ(w, r, groupID, faqSub)
+		return
+	}
+
 	switch r.Method {
 	case http.MethodGet:
 		g := s.bot.GetGroup(id)
@@ -1596,6 +1795,12 @@ func (s *Server) handleGroup(w http.ResponseWriter, r *http.Request) {
 			if req.AdminOnlyCommands != nil {
 				if err := s.modStore.SetGroupConfigField(ctx, id, "admin_only_commands", boolFieldVal(*req.AdminOnlyCommands)); err != nil {
 					s.writeError(w, http.StatusInternalServerError, "failed to update admin-only command setting")
+					return
+				}
+			}
+			if req.SudoOnly != nil {
+				if err := s.modStore.SetGroupConfigField(ctx, id, "sudo_only", boolFieldVal(*req.SudoOnly)); err != nil {
+					s.writeError(w, http.StatusInternalServerError, "failed to update owner/sudo-only mode setting")
 					return
 				}
 			}
@@ -1660,6 +1865,79 @@ func (s *Server) handleGroup(w http.ResponseWriter, r *http.Request) {
 				m := strings.ToLower(strings.TrimSpace(*req.AntiStatusMode))
 				if m == "delete" || m == "warn" || m == "kick" {
 					_ = s.modStore.SetShield(ctx, id, "anti_status_mode", m)
+				}
+			}
+			if req.AntiTag != nil {
+				_ = s.modStore.SetShield(ctx, id, "anti_tag", boolFieldVal(*req.AntiTag))
+			}
+			if req.AntiTagLimit != nil && *req.AntiTagLimit >= 2 && *req.AntiTagLimit <= 100 {
+				_ = s.modStore.SetShield(ctx, id, "anti_tag_limit", strconv.Itoa(*req.AntiTagLimit))
+			}
+			if req.AntiTagMode != nil {
+				m := strings.ToLower(strings.TrimSpace(*req.AntiTagMode))
+				if m == "warn" || m == "delete" || m == "kick" {
+					_ = s.modStore.SetShield(ctx, id, "anti_tag_mode", m)
+				}
+			}
+			if req.AntiForeign != nil {
+				_ = s.modStore.SetShield(ctx, id, "anti_foreign", boolFieldVal(*req.AntiForeign))
+			}
+			if req.AntiForeignAllow != nil {
+				var codes []string
+				seenCode := make(map[string]struct{})
+				for _, raw := range req.AntiForeignAllow {
+					c := strings.Map(func(r rune) rune {
+						if r >= '0' && r <= '9' {
+							return r
+						}
+						return -1
+					}, raw)
+					if c == "" {
+						continue
+					}
+					if _, dup := seenCode[c]; dup {
+						continue
+					}
+					seenCode[c] = struct{}{}
+					codes = append(codes, c)
+				}
+				_ = s.modStore.SetShield(ctx, id, "anti_foreign_allow", strings.Join(codes, ","))
+			}
+			if req.AntiDemote != nil {
+				_ = s.modStore.SetShield(ctx, id, "anti_demote", boolFieldVal(*req.AntiDemote))
+			}
+			if req.AntiPromote != nil {
+				_ = s.modStore.SetShield(ctx, id, "anti_promote", boolFieldVal(*req.AntiPromote))
+			}
+			if req.TopDigest != nil {
+				td := strings.ToLower(strings.TrimSpace(*req.TopDigest))
+				if td == "daily" || td == "weekly" || td == "off" {
+					_ = s.modStore.SetShield(ctx, id, "top_digest", td)
+					if schedStore, ok := s.modStore.(command.ScheduledActionStore); ok {
+						switch td {
+						case "daily":
+							_, _ = schedStore.DeleteScheduledAction(ctx, id, "top_weekly")
+							_ = schedStore.UpsertScheduledAction(ctx, command.ScheduledAction{
+								GroupJID:    id,
+								Action:      "top_daily",
+								FireAt:      time.Now().Add(24 * time.Hour).Unix(),
+								IntervalSec: 24 * 3600,
+								CreatedBy:   "dashboard",
+							})
+						case "weekly":
+							_, _ = schedStore.DeleteScheduledAction(ctx, id, "top_daily")
+							_ = schedStore.UpsertScheduledAction(ctx, command.ScheduledAction{
+								GroupJID:    id,
+								Action:      "top_weekly",
+								FireAt:      time.Now().Add(7 * 24 * time.Hour).Unix(),
+								IntervalSec: 7 * 24 * 3600,
+								CreatedBy:   "dashboard",
+							})
+						case "off":
+							_, _ = schedStore.DeleteScheduledAction(ctx, id, "top_daily")
+							_, _ = schedStore.DeleteScheduledAction(ctx, id, "top_weekly")
+						}
+					}
 				}
 			}
 			if req.WarnLimit != nil && *req.WarnLimit >= 1 && *req.WarnLimit <= 20 {

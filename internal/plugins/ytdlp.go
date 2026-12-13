@@ -33,7 +33,70 @@ var (
 		return net.DefaultResolver.LookupNetIP(ctx, "ip", host)
 	}
 	cgnatPrefix = netip.MustParsePrefix("100.64.0.0/10")
+
+	youtubeFallbackClientProfiles = []string{
+		"android_vr,tv_embedded",
+		"mweb,web_embedded,ios",
+	}
 )
+
+func isYouTubeURL(rawURL string) bool {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	for _, prefix := range []string{"www.", "m.", "music."} {
+		host = strings.TrimPrefix(host, prefix)
+	}
+	return host == "youtube.com" ||
+		host == "youtu.be" ||
+		host == "youtube-nocookie.com" ||
+		host == "googlevideo.com" ||
+		strings.HasSuffix(host, ".youtube.com") ||
+		strings.HasSuffix(host, ".googlevideo.com")
+}
+
+func isYouTubeRetryableOutput(output string) bool {
+	low := strings.ToLower(output)
+	for _, marker := range []string{
+		"confirm you're not a bot",
+		"confirm you’re not a bot",
+		"sign in",
+		"cookies",
+		"http error 403",
+		"403: forbidden",
+		"403 forbidden",
+		"http error 401",
+		"requested format is not available",
+		"po token",
+		"failed to extract any player response",
+		"page needs to be reloaded",
+		"unable to extract",
+	} {
+		if strings.Contains(low, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func shouldFallbackSearchCandidate(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	return true
+}
+
+func clearDirEntries(dir string) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		_ = os.RemoveAll(filepath.Join(dir, entry.Name()))
+	}
+}
 
 type ytdlpFormat struct {
 	FormatID       string  `json:"format_id"`
@@ -295,17 +358,45 @@ func probeMedia(ctx context.Context, mediaURL string) (*ytdlpMeta, error) {
 	}
 	defer release()
 
-	probeCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	probeCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
 
-	args := []string{"-J", "--no-playlist", "--no-warnings", "--skip-download", "--no-check-formats", "--socket-timeout", "15"}
-	args = append(args, potProviderArgs()...)
-	args = append(args, cookieArgs()...)
-	args = append(args, proxyArgs(mediaURL)...)
-	args = append(args, "--", mediaURL)
+	runProbe := func(includeCookies bool, ytClientProfile string) ([]byte, error) {
+		args := []string{"-J", "--no-playlist", "--no-warnings", "--skip-download", "--no-check-formats", "--socket-timeout", "15"}
+		args = append(args, potProviderArgs()...)
+		if ytClientProfile != "" {
+			args = append(args, "--extractor-args", "youtube:player_client="+ytClientProfile)
+		}
+		if includeCookies {
+			args = append(args, cookieArgs()...)
+		}
+		args = append(args, proxyArgs(mediaURL)...)
+		args = append(args, "--", mediaURL)
 
-	cmd := exec.CommandContext(probeCtx, ytdlpBin, args...)
-	output, err := cmd.CombinedOutput()
+		cmd := exec.CommandContext(probeCtx, ytdlpBin, args...)
+		return cmd.CombinedOutput()
+	}
+
+	output, err := runProbe(true, "")
+	if err != nil && !errors.Is(err, context.Canceled) && probeCtx.Err() == nil &&
+		isYouTubeURL(mediaURL) && isYouTubeRetryableOutput(string(output)) {
+		for _, profile := range youtubeFallbackClientProfiles {
+			if probeCtx.Err() != nil {
+				break
+			}
+			fbOut, fbErr := runProbe(false, profile)
+			if fbErr == nil {
+				output = fbOut
+				err = nil
+				break
+			}
+			output = fbOut
+			err = fbErr
+			if !isYouTubeRetryableOutput(string(fbOut)) {
+				break
+			}
+		}
+	}
 	if err != nil {
 		return nil, fmt.Errorf("probe failed: %v\n%s", err, truncateOutput(string(output)))
 	}
@@ -659,15 +750,34 @@ func searchYouTube(ctx context.Context, query string, maxResults int) ([]ytdlpSe
 	searchCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
 
-	args := []string{
-		"-J", "--flat-playlist", "--no-warnings", "--skip-download",
-		"--no-check-formats", "--socket-timeout", "15",
-	}
-	args = append(args, cookieArgs()...)
-	args = append(args, "--", fmt.Sprintf("ytsearch%d:%s", maxResults, query))
+	searchQuery := fmt.Sprintf("ytsearch%d:%s", maxResults, query)
+	runSearch := func(includeCookies bool) ([]byte, error) {
+		args := []string{
+			"-J", "--flat-playlist", "--no-warnings", "--skip-download",
+			"--no-check-formats", "--socket-timeout", "15",
+		}
+		args = append(args, potProviderArgs()...)
+		if includeCookies {
+			args = append(args, cookieArgs()...)
+		}
+		args = append(args, proxyArgs("https://www.youtube.com")...)
+		args = append(args, "--", searchQuery)
 
-	cmd := exec.CommandContext(searchCtx, ytdlpBin, args...)
-	output, err := cmd.CombinedOutput()
+		cmd := exec.CommandContext(searchCtx, ytdlpBin, args...)
+		return cmd.CombinedOutput()
+	}
+
+	output, err := runSearch(true)
+	if err != nil && hasCookiesConfigured() && !errors.Is(err, context.Canceled) &&
+		searchCtx.Err() == nil && isYouTubeRetryableOutput(string(output)) {
+		if fbOut, fbErr := runSearch(false); fbErr == nil {
+			output = fbOut
+			err = nil
+		} else {
+			output = fbOut
+			err = fbErr
+		}
+	}
 	if err != nil {
 		return nil, fmt.Errorf("search failed: %v\n%s", err, truncateOutput(string(output)))
 	}
@@ -789,80 +899,119 @@ func downloadOption(ctx context.Context, mediaURL string, opt dlOption) (*mediaF
 	}
 
 	outputTemplate := filepath.Join(tmpDir, "media.%(ext)s")
-	commonArgs := []string{
-		"-o", outputTemplate,
-		"--no-playlist",
-		"--playlist-items", "1",
-		"--match-filter", "!is_live",
-		"--no-warnings",
-		"--max-filesize", "2G",
-		"-N", "4",
-		"--socket-timeout", "15",
-		"--no-part",
+	requestedFormat := opt.FormatSpec
+	if requestedFormat == "" {
+		if opt.Kind == "audio" {
+			requestedFormat = "bestaudio/best"
+		} else {
+			requestedFormat = videoFormatSelector(720)
+		}
 	}
-	commonArgs = append(commonArgs, potProviderArgs()...)
-	commonArgs = append(commonArgs, cookieArgs()...)
-	commonArgs = append(commonArgs, proxyArgs(mediaURL)...)
 
-	var args []string
-	if opt.Kind == "audio" {
-		bitrate := opt.AudioBitrate
-		if bitrate == "" {
-			bitrate = "0"
-		}
-		formatSpec := opt.FormatSpec
-		if formatSpec == "" {
-			formatSpec = "bestaudio/best"
-		}
-		args = append(args,
-			"-f", formatSpec,
-			"--extract-audio",
-			"--audio-format", "mp3",
-			"--audio-quality", bitrate,
-			"--postprocessor-args", "ExtractAudio+ffmpeg:-threads 0",
-		)
-	} else {
-		formatSpec := opt.FormatSpec
-		if formatSpec == "" {
-			formatSpec = videoFormatSelector(720)
-		}
-		args = append(args, "-f", formatSpec)
-		if opt.SortSpec != "" {
-			args = append(args, "-S", opt.SortSpec)
-		}
-		args = append(args,
-			"--merge-output-format", "mp4",
-			"--postprocessor-args", "Merger+ffmpeg:-movflags +faststart",
-		)
-	}
-	args = append(args, commonArgs...)
-	args = append(args, "--", mediaURL)
+	runDownload := func(formatSpec, sortSpec string, includeCookies bool, ytClientProfile string) ([]byte, error) {
+		clearDirEntries(tmpDir)
 
-	cmd := exec.CommandContext(ctx, ytdlpBin, args...)
-	cmd.Dir = tmpDir
-	output, err := cmd.CombinedOutput()
-	if err != nil {
-		if opt.Kind != "audio" && strings.Contains(string(output), "Requested format is not available") {
-			fallbackArgs := []string{
-				"-f", "bestvideo+bestaudio/best",
+		var args []string
+		if opt.Kind == "audio" {
+			bitrate := opt.AudioBitrate
+			if bitrate == "" {
+				bitrate = "0"
+			}
+			args = append(args,
+				"-f", formatSpec,
+				"--extract-audio",
+				"--audio-format", "mp3",
+				"--audio-quality", bitrate,
+				"--postprocessor-args", "ExtractAudio+ffmpeg:-threads 0",
+			)
+		} else {
+			args = append(args, "-f", formatSpec)
+			if sortSpec != "" {
+				args = append(args, "-S", sortSpec)
+			}
+			args = append(args,
 				"--merge-output-format", "mp4",
 				"--postprocessor-args", "Merger+ffmpeg:-movflags +faststart",
-			}
-			fallbackArgs = append(fallbackArgs, commonArgs...)
-			fallbackArgs = append(fallbackArgs, "--", mediaURL)
-			fbCmd := exec.CommandContext(ctx, ytdlpBin, fallbackArgs...)
-			fbCmd.Dir = tmpDir
-			fbOut, fbErr := fbCmd.CombinedOutput()
-			if fbErr != nil {
-				_ = os.RemoveAll(tmpDir)
-				return nil, fmt.Errorf("yt-dlp failed: %v\n%s", fbErr, truncateOutput(string(fbOut)))
-			}
-		} else if !errors.Is(err, context.Canceled) {
-			_ = os.RemoveAll(tmpDir)
-			return nil, fmt.Errorf("yt-dlp failed: %v\n%s", err, truncateOutput(string(output)))
-		} else {
+			)
+		}
+
+		args = append(args,
+			"-o", outputTemplate,
+			"--no-playlist",
+			"--playlist-items", "1",
+			"--match-filter", "!is_live",
+			"--no-warnings",
+			"--max-filesize", "2G",
+			"-N", "4",
+			"--socket-timeout", "15",
+			"--no-part",
+		)
+		args = append(args, potProviderArgs()...)
+		if ytClientProfile != "" {
+			args = append(args, "--extractor-args", "youtube:player_client="+ytClientProfile)
+		}
+		if includeCookies {
+			args = append(args, cookieArgs()...)
+		}
+		args = append(args, proxyArgs(mediaURL)...)
+		args = append(args, "--", mediaURL)
+
+		cmd := exec.CommandContext(ctx, ytdlpBin, args...)
+		cmd.Dir = tmpDir
+		return cmd.CombinedOutput()
+	}
+
+	output, err := runDownload(requestedFormat, opt.SortSpec, true, "")
+	if err != nil {
+		if errors.Is(err, context.Canceled) || ctx.Err() != nil {
 			_ = os.RemoveAll(tmpDir)
 			return nil, err
+		}
+
+		if isYouTubeURL(mediaURL) && isYouTubeRetryableOutput(string(output)) {
+			for _, profile := range youtubeFallbackClientProfiles {
+				if ctx.Err() != nil {
+					break
+				}
+				fbFormat := requestedFormat
+				fbSort := opt.SortSpec
+				if opt.Kind != "audio" && strings.Contains(string(output), "Requested format is not available") {
+					fbFormat = "bestvideo+bestaudio/best"
+					fbSort = ""
+				}
+				fbOut, fbErr := runDownload(fbFormat, fbSort, false, profile)
+				if fbErr == nil {
+					output = fbOut
+					err = nil
+					break
+				}
+				if opt.Kind != "audio" && strings.Contains(string(fbOut), "Requested format is not available") && fbFormat != "bestvideo+bestaudio/best" {
+					fbOut2, fbErr2 := runDownload("bestvideo+bestaudio/best", "", false, profile)
+					if fbErr2 == nil {
+						output = fbOut2
+						err = nil
+						break
+					}
+					fbOut = fbOut2
+					fbErr = fbErr2
+				}
+				output = fbOut
+				err = fbErr
+			}
+		} else if opt.Kind != "audio" && strings.Contains(string(output), "Requested format is not available") {
+			fbOut, fbErr := runDownload("bestvideo+bestaudio/best", "", true, "")
+			if fbErr == nil {
+				output = fbOut
+				err = nil
+			} else {
+				output = fbOut
+				err = fbErr
+			}
+		}
+
+		if err != nil {
+			_ = os.RemoveAll(tmpDir)
+			return nil, fmt.Errorf("yt-dlp failed: %v\n%s", err, truncateOutput(string(output)))
 		}
 	}
 

@@ -257,6 +257,7 @@ const EP = {
   settings:'/settings', prefix:'/commands/prefix',
   commands:'/commands', command:n=>`/commands/${enc(n)}`,
   groups:'/groups', group:id=>`/groups/${enc(id)}`,
+  groupFaq:id=>`/groups/${enc(id)}/faq`, groupFaqItem:(id,fid)=>`/groups/${enc(id)}/faq/${enc(fid)}`,
   disabledChats:'/chats/disabled', disabledChat:id=>`/chats/disabled/${enc(id)}`,
   modSettings:'/moderation/settings',
   modEnrolled:'/moderation/enrolled', modEnrolledItem:id=>`/moderation/enrolled/${enc(id)}`,
@@ -770,8 +771,11 @@ views.settings=async root=>{
       <div class="field"><label for="s-kel">ElevenLabs API Key ${s.elevenlabs_configured?'<span class="tag ok">Configured</span>':'<span class="tag">Unset</span>'}</label><input id="s-kel" type="password" autocomplete="new-password" placeholder="${s.elevenlabs_configured?'•••••••• (enter to replace)':'Paste ElevenLabs API key'}"></div>
       <hr style="border:none;border-top:1px solid var(--line);margin:4px 0">
       <div class="row2"><div class="field"><label for="s-adel">Anti-Delete Target</label><input id="s-adel" type="text" placeholder="off, owner, chat, or JID" value="${esc(s.antidelete_target||'off')}"></div>
-      <div class="field"><label for="s-avv">Auto View-Once Target</label><input id="s-avv" type="text" placeholder="off, owner, or JID" value="${esc(s.autovv_target||'off')}"></div></div>
-      <div><div class="toggle-row"><div><b>Auto-Status View</b><small>Automatically mark contacts' statuses as seen (off by default).</small></div>${sw('s-asv',!!s.autostatus_view)}</div>
+      <div class="field"><label for="s-aedit">Anti-Edit Target</label><input id="s-aedit" type="text" placeholder="off, owner, chat, or JID" value="${esc(s.antiedit_target||'off')}"></div></div>
+      <div class="row2"><div class="field"><label for="s-avv">Auto View-Once Target</label><input id="s-avv" type="text" placeholder="off, owner, or JID" value="${esc(s.autovv_target||'off')}"></div>
+      <div class="field"><label for="s-acallm">Anti-Call Auto-Reply Message</label><input id="s-acallm" type="text" placeholder="Optional reply when rejecting calls" value="${esc(s.anticall_message||'')}"></div></div>
+      <div><div class="toggle-row"><div><b>Anti-Call Protection</b><small>Automatically reject incoming WhatsApp voice/video calls.</small></div>${sw('s-acall',!!s.anticall_enabled)}</div>
+      <div class="toggle-row"><div><b>Auto-Status View</b><small>Automatically mark contacts' statuses as seen (off by default).</small></div>${sw('s-asv',!!s.autostatus_view)}</div>
       <div class="toggle-row"><div><b>Auto-Status Like Reactions</b><small>React to viewed statuses using the emoji pool below.</small></div>${sw('s-asl',!!s.autostatus_like)}</div></div>
       <div class="field"><label for="s-ase">Auto-Status Reaction Emojis</label><input id="s-ase" type="text" placeholder="❤️ 🔥 👏 😍" value="${esc((s.autostatus_emojis||[]).join(' '))}"></div>
       <div class="err-t" id="s-e" role="alert"></div>
@@ -784,7 +788,7 @@ views.settings=async root=>{
       if(prefix!==(s.prefix||'') && !await confirmDialog({title:prefix?`Change prefix to “${prefix}”?`:'Disable command prefix?',body:'Users will need to use the new prefix immediately. The old prefix stops working.',confirmText:'Change prefix'})) return;
       const btn=$('button[type=submit]',el);
       const ok=await run(btn,async()=>{
-        const body={bot_name:name,description:$('#s-desc').value.trim(),language:$('#s-lang').value,timezone:$('#s-tz').value,auto_start:$('#s-auto').checked,maintenance:$('#s-maint').checked,bot_mode:$('#s-mode').value,sudo_numbers:parseSudo($('#s-sudo').value),tts_provider:$('#s-tts').value,tts_voice:$('#s-ttsv').value.trim(),ai_provider:$('#s-aip').value,ai_model:$('#s-aim').value.trim(),antidelete_target:$('#s-adel').value.trim(),autovv_target:$('#s-avv').value.trim(),autostatus_view:$('#s-asv').checked,autostatus_like:$('#s-asl').checked,autostatus_emojis:$('#s-ase').value.trim()};
+        const body={bot_name:name,description:$('#s-desc').value.trim(),language:$('#s-lang').value,timezone:$('#s-tz').value,auto_start:$('#s-auto').checked,maintenance:$('#s-maint').checked,bot_mode:$('#s-mode').value,sudo_numbers:parseSudo($('#s-sudo').value),tts_provider:$('#s-tts').value,tts_voice:$('#s-ttsv').value.trim(),ai_provider:$('#s-aip').value,ai_model:$('#s-aim').value.trim(),antidelete_target:$('#s-adel').value.trim(),antiedit_target:$('#s-aedit').value.trim(),anticall_enabled:$('#s-acall').checked,anticall_message:$('#s-acallm').value.trim(),autovv_target:$('#s-avv').value.trim(),autostatus_view:$('#s-asv').checked,autostatus_like:$('#s-asl').checked,autostatus_emojis:$('#s-ase').value.trim()};
         const kg=$('#s-kgem').value.trim(); if(kg) body.gemini_api_key=kg;
         const kr=$('#s-kgroq').value.trim(); if(kr) body.groq_api_key=kr;
         const ke=$('#s-kel').value.trim(); if(ke) body.elevenlabs_api_key=ke;
@@ -863,29 +867,65 @@ views.groups=async root=>{
     catch(e){ Object.assign(g,prev); paint(); if(e.status!==401) toast(e.message,'err'); }
   }
   async function configure(id){
-    let g,cmds=[];
-    try{ [g,cmds]=await Promise.all([api(EP.group(id)),api(EP.commands).then(items).catch(()=>[])]); }catch(e){ toast(e.message,'err'); return; }
+    let g,cmds=[],faqs=[];
+    try{ [g,cmds,faqs]=await Promise.all([api(EP.group(id)),api(EP.commands).then(items).catch(()=>[]),api(EP.groupFaq(id)).then(items).catch(()=>[])]); }catch(e){ toast(e.message,'err'); return; }
     g=g2(g||{id}); const dis=new Set(g.disabled_commands||[]);
+    const renderFaqRows=list=>list.length?list.map(f=>`<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:6px 0;border-bottom:1px solid var(--line)">
+      <div style="min-width:0"><span class="tag">${esc(f.trigger_type||'keyword')}</span> <span class="mono" style="font-size:12px">${esc(f.pattern)}</span>${(f.aliases&&f.aliases.length)?` <small class="muted">(${esc(f.aliases.join(', '))})</small>`:''}<div class="muted" style="font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(f.response)}</div></div>
+      <button type="button" class="btn ghost sm" data-faq-del="${esc(f.id)}">Remove</button></div>`).join(''):'<div class="muted" style="font-size:13px">No auto-reply triggers configured yet.</div>';
     openModal(`<h3>${esc(g.name||id)}</h3><p>${fmtNum(g.members)} members</p><form class="form" id="f-g">
       <div><div class="toggle-row"><div><b>Bot enabled</b><small>Respond to commands in this group.</small></div>${sw('g-bot',g.bot_enabled!==false)}</div>
       <div class="toggle-row"><div><b>Welcome messages</b></div>${sw('g-wel',!!g.welcome_enabled)}</div>
       <div class="toggle-row"><div><b>Media moderation</b><small>Scan media in this group against enrolled references.</small></div>${sw('g-mod',!!g.moderation_enabled)}</div>
       <div class="toggle-row"><div><b>Admin-only commands</b><small>Only group admins can use the bot here.</small></div>${sw('g-adm',!!g.admin_only_commands)}</div>
+      <div class="toggle-row"><div><b>Owner &amp; Sudo only (Private)</b><small>Only bot owners and sudo users can use the bot in this group.</small></div>${sw('g-sudo',!!g.sudo_only)}</div>
       <div class="toggle-row"><div><b>Auto-Download Links</b><small>Automatically download Reels, TikTok, X & Shorts links in chat.</small></div>${sw('g-adl',!!g.auto_dl)}</div>
       <div class="toggle-row"><div><b>AI Chat Replies</b><small>Respond when mentioned or replied to in this group.</small></div>${sw('g-ai',!!g.ai_chat_enabled)}</div>
       <div class="toggle-row"><div><b>Anti-Link Shield</b><small>Block external URLs from non-admins.</small></div>${sw('g-al',!!g.anti_link)}</div>
       <div class="toggle-row"><div><b>Anti-Word Filter</b><small>Block configured bad words & slurs.</small></div>${sw('g-aw',!!g.anti_word)}</div>
-      <div class="toggle-row"><div><b>Anti-Status Shield</b><small>Block group status mentions from non-admins.</small></div>${sw('g-as',!!g.anti_status)}</div></div>
+      <div class="toggle-row"><div><b>Anti-Status Shield</b><small>Block group status mentions from non-admins.</small></div>${sw('g-as',!!g.anti_status)}</div>
+      <div class="toggle-row"><div><b>Anti-Tag Shield</b><small>Block non-admin mass mentions above the limit below.</small></div>${sw('g-at',!!g.anti_tag)}</div>
+      <div class="toggle-row"><div><b>Anti-Foreign Guard</b><small>Remove non-admin joiners outside allowed country codes.</small></div>${sw('g-af',!!g.anti_foreign)}</div>
+      <div class="toggle-row"><div><b>Anti-Demote Guard</b><small>Automatically revert unauthorized admin demotions.</small></div>${sw('g-adem',!!g.anti_demote)}</div>
+      <div class="toggle-row"><div><b>Anti-Promote Guard</b><small>Automatically revert unauthorized admin promotions.</small></div>${sw('g-aprom',!!g.anti_promote)}</div></div>
       <div class="row2"><div class="field"><label for="g-alm">Anti-Link Mode</label><select id="g-alm">${['warn','delete','kick'].map(m=>`<option value="${m}" ${(g.anti_link_mode||'warn')===m?'selected':''}>${m}</option>`).join('')}</select></div>
       <div class="field"><label for="g-wl">Warn Strike Limit</label><input id="g-wl" type="number" min="1" max="20" value="${Number(g.warn_limit||3)}"></div></div>
+      <div class="row2"><div class="field"><label for="g-atm">Anti-Tag Mode</label><select id="g-atm">${['warn','delete','kick'].map(m=>`<option value="${m}" ${(g.anti_tag_mode||'warn')===m?'selected':''}>${m}</option>`).join('')}</select></div>
+      <div class="field"><label for="g-atl">Anti-Tag Mention Limit</label><input id="g-atl" type="number" min="2" max="100" value="${Number(g.anti_tag_limit||10)}"></div></div>
+      <div class="row2"><div class="field"><label for="g-afa">Allowed Country Codes</label><input id="g-afa" type="text" placeholder="1, 44, 91" value="${esc((g.anti_foreign_allow||[]).join(', '))}"></div>
+      <div class="field"><label for="g-digest">Auto Leaderboard Digest</label><select id="g-digest">${['off','daily','weekly'].map(m=>`<option value="${m}" ${(g.top_digest||'off')===m?'selected':''}>${m}</option>`).join('')}</select></div></div>
       <div class="field"><label for="g-msg">Welcome message</label><textarea id="g-msg" maxlength="500">${esc(g.welcome_message)}</textarea></div>
+      <div class="field"><span class="lbl">Auto-Reply / FAQ Triggers</span>
+        <div id="g-faq-list">${renderFaqRows(faqs)}</div>
+        <div class="row2" style="margin-top:8px"><select id="g-faq-type"><option value="keyword">keyword</option><option value="regex">regex</option></select>
+        <input id="g-faq-pat" type="text" placeholder="Keyword (or comma aliases) / regex"></div>
+        <div style="display:flex;gap:8px;margin-top:6px"><input id="g-faq-res" type="text" placeholder="Reply text (supports {{user}}, {{group}})" style="flex:1"><button class="btn ghost sm" type="button" id="g-faq-add">Add trigger</button></div>
+      </div>
       ${cmds.length?`<div class="field"><span class="lbl">Disable commands in this group</span><div style="display:flex;flex-wrap:wrap;gap:8px 18px">${cmds.map(c=>{const n=typeof c==='string'?c:c.name;return `<label style="display:flex;gap:8px;align-items:center"><input type="checkbox" data-dc="${esc(n)}" ${dis.has(n)?'checked':''}> <span class="mono" style="font-size:13px">${esc(n)}</span></label>`}).join('')}</div></div>`:''}
       ${(g.admins||[]).length?`<div class="field"><span class="lbl">Group admins</span><div class="muted" style="font-size:14px">${g.admins.map(a=>esc(a.name||maskId(a.jid||a))).join(', ')}</div></div>`:''}
       <div class="dlg-f"><button class="btn ghost" type="button" id="g-x">Cancel</button><button class="btn" type="submit">Save</button></div></form>`,m=>{
       $('#g-x',m).onclick=()=>m.close();
+      const faqBox=$('#g-faq-list',m);
+      faqBox.onclick=async ev=>{
+        const b=ev.target.closest('[data-faq-del]'); if(!b) return;
+        const fid=b.dataset.faqDel;
+        try{ await api(EP.groupFaqItem(id,fid),{method:'DELETE'}); faqs=faqs.filter(x=>x.id!==fid); faqBox.innerHTML=renderFaqRows(faqs); toast('Trigger removed','ok'); }
+        catch(err){ toast(err.message,'err'); }
+      };
+      $('#g-faq-add',m).onclick=async()=>{
+        const tt=$('#g-faq-type',m).value, rawPat=$('#g-faq-pat',m).value.trim(), respTxt=$('#g-faq-res',m).value.trim();
+        if(!rawPat||!respTxt){ toast('Enter both trigger pattern and reply text.','err'); return; }
+        let pat=rawPat, aliases=[];
+        if(tt==='keyword'&&rawPat.includes(',')){ const parts=rawPat.split(',').map(x=>x.trim()).filter(Boolean); pat=parts[0]||''; aliases=parts.slice(1); }
+        try{
+          const created=await api(EP.groupFaq(id),{method:'POST',body:{trigger_type:tt,pattern:pat,aliases,response:respTxt}});
+          faqs.push(created); faqBox.innerHTML=renderFaqRows(faqs); $('#g-faq-pat',m).value=''; $('#g-faq-res',m).value=''; toast('Trigger added','ok');
+        }catch(err){ toast(err.message,'err'); }
+      };
       $('#f-g',m).onsubmit=async ev=>{
         ev.preventDefault();
-        const body={bot_enabled:$('#g-bot',m).checked,welcome_enabled:$('#g-wel',m).checked,moderation_enabled:$('#g-mod',m).checked,admin_only_commands:$('#g-adm',m).checked,auto_dl:$('#g-adl',m).checked,ai_chat_enabled:$('#g-ai',m).checked,anti_link:$('#g-al',m).checked,anti_link_mode:$('#g-alm',m).value,anti_word:$('#g-aw',m).checked,anti_status:$('#g-as',m).checked,warn_limit:Number($('#g-wl',m).value||3),welcome_message:$('#g-msg',m).value.trim(),disabled_commands:$$('[data-dc]:checked',m).map(x=>x.dataset.dc)};
+        const codes=$('#g-afa',m).value.split(/[,\s]+/).map(x=>x.replace(/\D/g,'')).filter(Boolean);
+        const body={bot_enabled:$('#g-bot',m).checked,welcome_enabled:$('#g-wel',m).checked,moderation_enabled:$('#g-mod',m).checked,admin_only_commands:$('#g-adm',m).checked,sudo_only:$('#g-sudo',m).checked,auto_dl:$('#g-adl',m).checked,ai_chat_enabled:$('#g-ai',m).checked,anti_link:$('#g-al',m).checked,anti_link_mode:$('#g-alm',m).value,anti_word:$('#g-aw',m).checked,anti_status:$('#g-as',m).checked,anti_tag:$('#g-at',m).checked,anti_tag_limit:Number($('#g-atl',m).value||10),anti_tag_mode:$('#g-atm',m).value,anti_foreign:$('#g-af',m).checked,anti_foreign_allow:codes,anti_demote:$('#g-adem',m).checked,anti_promote:$('#g-aprom',m).checked,top_digest:$('#g-digest',m).value,warn_limit:Number($('#g-wl',m).value||3),welcome_message:$('#g-msg',m).value.trim(),disabled_commands:$$('[data-dc]:checked',m).map(x=>x.dataset.dc)};
         if(await run($('button[type=submit]',m),()=>api(EP.group(id),{method:'PATCH',body}).then(()=>true),'Group settings saved')){ Object.assign(groups.find(x=>x.id===id)||{},body); paint(); m.close(); }
       };
     });
@@ -1046,7 +1086,7 @@ const M=(()=>{
     conn:{state:'connected',since:now-(3*3600+27*60)*1000}, linked:true,
     account:{jid:'15550100199:12@s.whatsapp.net',phone:'+1 555 010 0199',name:'Sonicos Bot'},
     messages:18432, qr:newQR(), groups, users, commands, history, logs,
-    settings:{bot_name:'Sonicos',prefix:'.',description:'A helpful WhatsApp assistant for community groups.',language:'en',timezone:Intl.DateTimeFormat().resolvedOptions().timeZone||'UTC',auto_start:true,maintenance:false,bot_mode:'public',sudo_numbers:['15550109988'],env_sudo_numbers:[],owner_numbers:['15550100199'],tts_provider:'auto',tts_voice:'',ai_provider:'auto',ai_model:'',gemini_configured:false,groq_configured:false,elevenlabs_configured:false,antidelete_target:'off',autovv_target:'off',autostatus_view:false,autostatus_like:false,autostatus_emojis:['❤️','🔥','👏','😍']},
+    settings:{bot_name:'Sonicos',prefix:'.',description:'A helpful WhatsApp assistant for community groups.',language:'en',timezone:Intl.DateTimeFormat().resolvedOptions().timeZone||'UTC',auto_start:true,maintenance:false,bot_mode:'public',sudo_numbers:['15550109988'],env_sudo_numbers:[],owner_numbers:['15550100199'],tts_provider:'auto',tts_voice:'',ai_provider:'auto',ai_model:'',gemini_configured:false,groq_configured:false,elevenlabs_configured:false,antidelete_target:'off',antiedit_target:'off',anticall_enabled:false,anticall_message:'',autovv_target:'off',autostatus_view:false,autostatus_like:false,autostatus_emojis:['❤️','🔥','👏','😍']},faqs:{},
     disabledDms:['15550107766@s.whatsapp.net'],
     mod:{enabled:true,dry_run:true,auto_delete:false,removal_enabled:true,warning_threshold:3,removal_violation:4,high_confidence:.9,possible_confidence:.6},
     enrolled:Array.from({length:8},(_,i)=>({id:'e_'+hex(6),label:'ref-'+hex(6),type:MEDIA[i%5],enrolled_at:iso(now-(i+1)*86400e3*rnd(1,4)),enrolled_by_name:pick(first)+' '+pick(last)})),
@@ -1118,7 +1158,7 @@ async function mockApi(path,method='GET',body){
   if(p===EP.disconnect&&post){ c.state='disconnected'; mockLog('warning','connection','Disconnected from dashboard'); mockPush(); return {ok:true}; }
   if(p===EP.unlink&&post){ c.state='disconnected'; M.linked=false; mockLog('warning','connection','Account unlinked from dashboard'); mockPush(); return {ok:true}; }
   if(p===EP.settings){
-    if(method==='PUT'){ ['bot_name','description','language','timezone','auto_start','maintenance','bot_mode','sudo_numbers','tts_provider','tts_voice','ai_provider','ai_model','antidelete_target','autovv_target','autostatus_view','autostatus_like'].forEach(k=>{ if(body&&k in body) M.settings[k]=body[k]; }); mockLog('info','config','Settings updated from dashboard'); mockPush(); }
+    if(method==='PUT'){ ['bot_name','description','language','timezone','auto_start','maintenance','bot_mode','sudo_numbers','tts_provider','tts_voice','ai_provider','ai_model','antidelete_target','antiedit_target','anticall_enabled','anticall_message','autovv_target','autostatus_view','autostatus_like'].forEach(k=>{ if(body&&k in body) M.settings[k]=body[k]; }); mockLog('info','config','Settings updated from dashboard'); mockPush(); }
     return {...M.settings};
   }
   if(p===EP.disabledChats){
@@ -1142,7 +1182,15 @@ async function mockApi(path,method='GET',body){
   }
   if(p===EP.groups) return M.groups.map(({admins,disabled_commands,welcome_message,...r})=>r);
   if(p.startsWith(EP.groups+'/')){
-    const gr=M.groups.find(x=>x.id===tail(EP.groups+'/')); if(!gr) bad('Group not found',404);
+    const rest=tail(EP.groups+'/');
+    if(rest.includes('/faq')){
+      const idx=rest.indexOf('/faq'), gid=rest.slice(0,idx), fid=rest.slice(idx+5);
+      M.faqs[gid]=M.faqs[gid]||[];
+      if(method==='GET') return {items:[...M.faqs[gid]]};
+      if(method==='POST'){ const item={id:hex(4),group_jid:gid,trigger_type:body.trigger_type||'keyword',pattern:body.pattern||'',aliases:body.aliases||[],response:body.response||''}; M.faqs[gid].push(item); return item; }
+      if(method==='DELETE'){ M.faqs[gid]=M.faqs[gid].filter(x=>x.id!==fid); return {ok:true,id:fid}; }
+    }
+    const gr=M.groups.find(x=>x.id===rest); if(!gr) bad('Group not found',404);
     if(method==='PATCH'){ Object.assign(gr,body); mockLog('info','group',`Settings changed for ${gr.name}`); }
     return {...gr};
   }
