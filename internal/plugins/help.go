@@ -35,6 +35,7 @@ var menuSections = []menuSection{
 	{id: "core", title: "Core", aliases: []string{"general", "system", "info"}},
 	{id: "sticker", title: "Media & Stickers", aliases: []string{"stickers", "media", "studio", "voice"}},
 	{id: "download", title: "Downloads", aliases: []string{"dl", "downloader", "downloads"}},
+	{id: "utilities", title: "Utilities & AI", aliases: []string{"util", "tools", "ai"}},
 	{id: "group", title: "Group", aliases: []string{"members", "community"}},
 	{id: "admin", title: "Admin & Settings", aliases: []string{"admins", "settings", "manage"}},
 	{id: "moderation", title: "Moderation & Shields", aliases: []string{"mod", "shields", "security"}},
@@ -45,12 +46,17 @@ var moderationCommands = map[string]bool{
 	"bansticker":       true,
 	"unbansticker":     true,
 	"bannedstickers":   true,
+	"warn":             true,
 	"warnings":         true,
 	"resetwarns":       true,
 	"antiloud":         true,
 	"antilink":         true,
 	"antiword":         true,
 	"antistatus":       true,
+	"antitag":          true,
+	"antiforeign":      true,
+	"antidemote":       true,
+	"antipromote":      true,
 	"warnlimit":        true,
 	"antispam":         true,
 	"antistickerflood": true,
@@ -137,10 +143,40 @@ var shortDesc = map[string]string{
 	"public":           "Switch bot to public mode",
 	"sudo":             "Manage sudo numbers",
 	"bot":              "Toggle bot on/off or private per chat",
+	"botstatus":        "Group-by-group public, private, on & off status",
 	"getjid":           "List all joined groups & JIDs",
 	"antidelete":       "Recover deleted messages & media",
+	"antiedit":         "Capture edited message diffs",
+	"anticall":         "Auto-reject incoming calls",
+	"privacy":          "Manage WhatsApp account privacy",
 	"autovv":           "Auto-capture incoming view-once media",
 	"autostatus":       "Auto-view & react to statuses",
+	"joingc":           "Join group from invite link",
+	"fullpp":           "Set full uncropped profile photo",
+	"warn":             "Warn a member manually",
+	"antitag":          "Block non-admin mass mentions",
+	"antiforeign":      "Restrict joins by country code",
+	"antidemote":       "Revert unauthorized admin demotions",
+	"antipromote":      "Revert unauthorized promotions",
+	"afk":              "Set away status & auto-notify",
+	"faq":              "Zero-prefix keyword/regex auto-replies",
+	"poll":             "Create a group poll",
+	"pin":              "Pin a replied message (24h/7d/30d)",
+	"unpin":            "Unpin a replied message",
+	"stt":              "Transcribe voice notes with Whisper",
+	"ocr":              "Extract text from images",
+	"tr":               "Translate text or quoted messages",
+	"lyrics":           "Search song lyrics",
+	"weather":          "Weather & 3-day outlook",
+	"wiki":             "Wikipedia article summaries",
+	"calc":             "Math expression calculator",
+	"qr":               "Generate a QR code PNG",
+	"readqr":           "Decode QR code from image",
+	"vcf":              "Export group contacts as .vcf",
+	"telesticker":      "Import Telegram sticker packs",
+	"ttt":              "Play Tic-Tac-Toe in chat",
+	"coinflip":         "Flip a coin",
+	"dice":             "Roll dice (dN or NdM)",
 }
 
 func sectionFor(cmd command.Command) string {
@@ -150,6 +186,8 @@ func sectionFor(cmd command.Command) string {
 		return "core"
 	case "Media & Stickers":
 		return "sticker"
+	case "Utilities":
+		return "utilities"
 	case "Group (Members)":
 		return "group"
 	case "Media":

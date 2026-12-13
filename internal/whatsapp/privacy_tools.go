@@ -132,6 +132,32 @@ func isRevokeProtocolMessage(evt *events.Message) (targetChat, targetMsgID strin
 	return chat, msgID, true
 }
 
+func isEditProtocolMessage(evt *events.Message) (targetChat, targetMsgID, newText string, ok bool) {
+	if evt == nil || evt.Message == nil {
+		return "", "", "", false
+	}
+	unwrapped := unwrapMessage(evt.Message, 0)
+	if unwrapped == nil {
+		return "", "", "", false
+	}
+	protoMsg := unwrapped.GetProtocolMessage()
+	if protoMsg == nil || protoMsg.GetType() != waE2E.ProtocolMessage_MESSAGE_EDIT || protoMsg.GetKey() == nil {
+		return "", "", "", false
+	}
+	msgID := strings.TrimSpace(protoMsg.GetKey().GetID())
+	if msgID == "" {
+		return "", "", "", false
+	}
+	chat := evt.Info.Chat.ToNonAD().String()
+	if rk := strings.TrimSpace(protoMsg.GetKey().GetRemoteJID()); rk != "" {
+		if parsed, err := types.ParseJID(rk); err == nil && !parsed.IsEmpty() {
+			chat = parsed.ToNonAD().String()
+		}
+	}
+	editedText := extractText(protoMsg.GetEditedMessage())
+	return chat, msgID, editedText, true
+}
+
 func (b *Bot) rememberViewOnce(ctx context.Context, evt *events.Message) {
 	if b == nil || b.voCache == nil || evt == nil {
 		return
@@ -265,9 +291,14 @@ func (b *Bot) observeMessageForPrivacy(ctx context.Context, evt *events.Message)
 	if evt == nil || evt.Message == nil || evt.Info.IsFromMe {
 		return
 	}
-	cfg := privacy.Default().Config()
-	cacheNeeded := cfg.AntiDeleteTarget != "" && cfg.AntiDeleteTarget != "off"
-	vvNeeded := cfg.AutoVVTarget != "" && cfg.AutoVVTarget != "off" && isViewOnceEvent(evt)
+	chatJID := evt.Info.Chat.ToNonAD().String()
+	_, chatAlt := resolveAltJIDs(b.client, evt)
+	mgr := privacy.Default()
+	antiDeleteTarget := mgr.ResolveAntiDeleteTarget(chatJID, chatAlt)
+	antiEditTarget := mgr.ResolveAntiEditTarget(chatJID, chatAlt)
+	autoVVTarget := mgr.ResolveAutoVVTarget(chatJID, chatAlt)
+	cacheNeeded := (antiDeleteTarget != "" && antiDeleteTarget != "off") || (antiEditTarget != "" && antiEditTarget != "off")
+	vvNeeded := autoVVTarget != "" && autoVVTarget != "off" && isViewOnceEvent(evt)
 	if !cacheNeeded && !vvNeeded {
 		return
 	}
@@ -335,14 +366,15 @@ func (b *Bot) observeMessageForPrivacy(ctx context.Context, evt *events.Message)
 		}
 
 		if vvNeeded && hasAtt {
-			b.forwardViewOnceMedia(pctx, evt, cfg.AutoVVTarget, extractText(evt.Message), att)
+			b.forwardViewOnceMedia(pctx, evt, autoVVTarget, extractText(evt.Message), att)
 		}
 	}()
 }
 
 func (b *Bot) handleIncomingRevoke(ctx context.Context, evt *events.Message, targetChat, targetMsgID string) {
-	cfg := privacy.Default().Config()
-	if cfg.AntiDeleteTarget == "" || cfg.AntiDeleteTarget == "off" {
+	_, chatAlt := resolveAltJIDs(b.client, evt)
+	antiDeleteTarget := privacy.Default().ResolveAntiDeleteTarget(targetChat, chatAlt)
+	if antiDeleteTarget == "" || antiDeleteTarget == "off" {
 		return
 	}
 	cache := privacy.Default().Cache()
@@ -357,7 +389,7 @@ func (b *Bot) handleIncomingRevoke(ctx context.Context, evt *events.Message, tar
 		return
 	}
 
-	destJID, destOk := b.resolvePrivacyTargetJID(cfg.AntiDeleteTarget, targetChat)
+	destJID, destOk := b.resolvePrivacyTargetJID(antiDeleteTarget, targetChat)
 	if !destOk || b.client == nil {
 		return
 	}
@@ -412,6 +444,113 @@ func (b *Bot) handleIncomingRevoke(ctx context.Context, evt *events.Message, tar
 		MIMEType: entry.MediaMIMEType,
 		Data:     entry.MediaData,
 	}, entry.StickerAnimated)
+}
+
+func (b *Bot) handleIncomingEdit(ctx context.Context, evt *events.Message, targetChat, targetMsgID, newText string) {
+	if evt == nil || evt.Info.IsFromMe || b.client == nil {
+		return
+	}
+	_, chatAlt := resolveAltJIDs(b.client, evt)
+	antiEditTarget := privacy.Default().ResolveAntiEditTarget(targetChat, chatAlt)
+	if antiEditTarget == "" || antiEditTarget == "off" {
+		return
+	}
+	newText = strings.TrimSpace(newText)
+	if newText == "" {
+		return
+	}
+	prev, ok := privacy.Default().Cache().UpdateText(targetChat, targetMsgID, newText)
+	if !ok {
+		return
+	}
+	oldText := strings.TrimSpace(prev.Text)
+	if oldText == "" || oldText == newText {
+		return
+	}
+	destJID, destOk := b.resolvePrivacyTargetJID(antiEditTarget, targetChat)
+	if !destOk {
+		return
+	}
+
+	rawSender := prev.SenderJID
+	if rawSender == "" {
+		rawSender = evt.Info.Sender.ToNonAD().String()
+	}
+	mentionJID, mentionUser := b.resolvePrivacyMention(ctx, destJID, rawSender, "")
+	if mentionUser == "" {
+		mentionUser = stripJIDUser(rawSender)
+	}
+	who := "@" + mentionUser
+	if prev.SenderName != "" && !prev.Group {
+		who = fmt.Sprintf("%s (+%s)", prev.SenderName, mentionUser)
+	}
+	var bld strings.Builder
+	fmt.Fprintf(&bld, "✏️ *Edited Message Captured*\nFrom: %s", who)
+	if prev.Group {
+		chatTitle := targetChat
+		if b.groups != nil {
+			if info, err := b.groups.GetInfo(ctx, targetChat); err == nil && strings.TrimSpace(info.Name) != "" {
+				chatTitle = info.Name
+			}
+		}
+		fmt.Fprintf(&bld, "\nGroup: *%s*", chatTitle)
+	}
+	fmt.Fprintf(&bld, "\n\n*Before:*\n%s\n\n*After:*\n%s", oldText, newText)
+
+	var mentions []string
+	if mentionJID != "" {
+		mentions = []string{mentionJID}
+	}
+	sendCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	msg := &waE2E.Message{
+		ExtendedTextMessage: &waE2E.ExtendedTextMessage{
+			Text:        proto.String(bld.String()),
+			ContextInfo: &waE2E.ContextInfo{MentionedJID: mentions},
+		},
+	}
+	_, _, _, _ = b.sender.Send(sendCtx, destJID, msg)
+}
+
+func (b *Bot) handleIncomingCallOffer(ctx context.Context, evt *events.CallOffer) {
+	if b == nil || b.client == nil || evt == nil {
+		return
+	}
+	cfg := privacy.Default().Config()
+	if !cfg.AntiCallEnabled {
+		return
+	}
+	callFrom := evt.CallCreator
+	if callFrom.IsEmpty() {
+		callFrom = evt.From
+	}
+	if callFrom.IsEmpty() {
+		return
+	}
+	callCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	if err := b.client.RejectCall(callCtx, callFrom, evt.CallID); err != nil {
+		if b.logger != nil {
+			b.logger.Warn("anti-call reject failed", "from", callFrom.String(), "call_id", evt.CallID, "error", err)
+		}
+		return
+	}
+	if b.logger != nil {
+		b.logger.Info("anti-call rejected incoming call", "from", callFrom.String(), "call_id", evt.CallID)
+	}
+	replyText := strings.TrimSpace(cfg.AntiCallMessage)
+	if replyText == "" || !evt.GroupJID.IsEmpty() {
+		return
+	}
+	callerKey := callFrom.ToNonAD().String()
+	if !b.shouldSendCallReply(callerKey) {
+		return
+	}
+	_, _, _, _ = b.sender.Send(callCtx, callFrom.ToNonAD(), &waE2E.Message{
+		ExtendedTextMessage: &waE2E.ExtendedTextMessage{
+			Text: proto.String(replyText),
+		},
+	})
 }
 
 func (b *Bot) resolvePrivacyMention(ctx context.Context, destJID types.JID, rawSenderJID, senderAlt string) (string, string) {

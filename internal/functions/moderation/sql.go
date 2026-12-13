@@ -72,6 +72,11 @@ type cachedGroupConfig struct {
 	expiresAt time.Time
 }
 
+type cachedFAQ struct {
+	items     []command.FAQTrigger
+	expiresAt time.Time
+}
+
 type SQLStore struct {
 	db               *sql.DB
 	isPostgres       bool
@@ -83,6 +88,7 @@ type SQLStore struct {
 	seenCache        map[string]cachedSeen
 	welcomeCache     map[string]cachedWelcome
 	groupConfigCache map[string]cachedGroupConfig
+	faqCache         map[string]cachedFAQ
 }
 
 func NewSQLStore(ctx context.Context, db *sql.DB, driver string) (*SQLStore, error) {
@@ -99,6 +105,7 @@ func NewSQLStore(ctx context.Context, db *sql.DB, driver string) (*SQLStore, err
 		seenCache:        make(map[string]cachedSeen),
 		welcomeCache:     make(map[string]cachedWelcome),
 		groupConfigCache: make(map[string]cachedGroupConfig),
+		faqCache:         make(map[string]cachedFAQ),
 	}
 	if err := store.initSchema(ctx); err != nil {
 		return nil, err
@@ -190,6 +197,32 @@ func (s *SQLStore) initSchema(ctx context.Context) error {
 			value TEXT NOT NULL,
 			updated_at BIGINT NOT NULL
 		)`,
+		`CREATE TABLE IF NOT EXISTS sonicos_afk (
+			user_id TEXT PRIMARY KEY,
+			reason TEXT NOT NULL DEFAULT '',
+			since BIGINT NOT NULL
+		)`,
+		`CREATE TABLE IF NOT EXISTS sonicos_faq (
+			id TEXT PRIMARY KEY,
+			group_jid TEXT NOT NULL,
+			trigger_type TEXT NOT NULL DEFAULT 'keyword',
+			pattern TEXT NOT NULL,
+			aliases TEXT NOT NULL DEFAULT '',
+			response TEXT NOT NULL,
+			created_by TEXT NOT NULL DEFAULT '',
+			created_at BIGINT NOT NULL
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_sonicos_faq_group ON sonicos_faq (group_jid)`,
+		`CREATE TABLE IF NOT EXISTS sonicos_scheduled_actions (
+			id TEXT PRIMARY KEY,
+			group_jid TEXT NOT NULL,
+			action TEXT NOT NULL,
+			fire_at BIGINT NOT NULL,
+			interval_sec BIGINT NOT NULL DEFAULT 0,
+			created_by TEXT NOT NULL DEFAULT '',
+			created_at BIGINT NOT NULL
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_sonicos_sched_due ON sonicos_scheduled_actions (fire_at)`,
 	}
 	for _, stmt := range stmts {
 		if _, err := s.db.ExecContext(ctx, stmt); err != nil {
@@ -590,6 +623,8 @@ func (s *SQLStore) GetShields(ctx context.Context, groupJID string) (command.Gro
 		AntiWordMode:   "warn",
 		AntiStatusMode: "delete",
 		WarnLimit:      3,
+		AntiTagLimit:   10,
+		AntiTagMode:    "warn",
 	}
 	rows, err := s.db.QueryContext(ctx, s.rebind(`
 		SELECT field, value FROM sonicos_group_shields WHERE group_jid = ?
@@ -662,6 +697,22 @@ func (s *SQLStore) GetShields(ctx context.Context, groupJID string) (command.Gro
 	shields.AntiSpam = parseBoolVal(vals["anti_spam"])
 	shields.AntiStickerFlood = parseBoolVal(vals["anti_sticker_flood"])
 	shields.AntiRaid = parseBoolVal(vals["anti_raid"])
+	shields.AntiTag = parseBoolVal(vals["anti_tag"])
+	if rawLim := strings.TrimSpace(vals["anti_tag_limit"]); rawLim != "" {
+		if n, err := strconv.Atoi(rawLim); err == nil && n >= 2 && n <= 100 {
+			shields.AntiTagLimit = n
+		}
+	}
+	if m := strings.ToLower(strings.TrimSpace(vals["anti_tag_mode"])); m == "warn" || m == "delete" || m == "kick" {
+		shields.AntiTagMode = m
+	}
+	shields.AntiForeign = parseBoolVal(vals["anti_foreign"])
+	shields.AntiForeignAllow = parseCSVList(vals["anti_foreign_allow"])
+	shields.AntiDemote = parseBoolVal(vals["anti_demote"])
+	shields.AntiPromote = parseBoolVal(vals["anti_promote"])
+	if td := strings.ToLower(strings.TrimSpace(vals["top_digest"])); td == "daily" || td == "weekly" || td == "off" {
+		shields.TopDigest = td
+	}
 	shields.AutoDL = parseBoolVal(vals["auto_dl"])
 	shields.AIChatEnabled = parseBoolVal(vals["ai_chat_enabled"])
 	if rawDB := strings.TrimSpace(vals["anti_loud_db"]); rawDB != "" {
@@ -1439,4 +1490,310 @@ func (s *SQLStore) listShieldMatchingChats(ctx context.Context, query, label str
 		return nil, fmt.Errorf("iterate %s chats: %w", label, err)
 	}
 	return chats, nil
+}
+
+func (s *SQLStore) SetAFK(ctx context.Context, userID, reason string, since int64) error {
+	userID = strings.TrimSpace(userID)
+	if userID == "" {
+		return errors.New("afk user id is required")
+	}
+	if since <= 0 {
+		since = time.Now().Unix()
+	}
+	if _, err := s.db.ExecContext(ctx, s.rebind(`
+		INSERT INTO sonicos_afk (user_id, reason, since)
+		VALUES (?, ?, ?)
+		ON CONFLICT (user_id) DO UPDATE SET reason = excluded.reason, since = excluded.since
+	`), userID, strings.TrimSpace(reason), since); err != nil {
+		return fmt.Errorf("set afk: %w", err)
+	}
+	return nil
+}
+
+func (s *SQLStore) GetAFK(ctx context.Context, userID string) (command.AFKEntry, bool, error) {
+	userID = strings.TrimSpace(userID)
+	if userID == "" {
+		return command.AFKEntry{}, false, nil
+	}
+	var entry command.AFKEntry
+	err := s.db.QueryRowContext(ctx, s.rebind(`
+		SELECT user_id, reason, since FROM sonicos_afk WHERE user_id = ?
+	`), userID).Scan(&entry.UserID, &entry.Reason, &entry.Since)
+	if errors.Is(err, sql.ErrNoRows) {
+		return command.AFKEntry{}, false, nil
+	}
+	if err != nil {
+		return command.AFKEntry{}, false, fmt.Errorf("get afk: %w", err)
+	}
+	return entry, true, nil
+}
+
+func (s *SQLStore) ClearAFK(ctx context.Context, userID string) (bool, error) {
+	userID = strings.TrimSpace(userID)
+	if userID == "" {
+		return false, nil
+	}
+	res, err := s.db.ExecContext(ctx, s.rebind(`
+		DELETE FROM sonicos_afk WHERE user_id = ?
+	`), userID)
+	if err != nil {
+		return false, fmt.Errorf("clear afk: %w", err)
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
+func (s *SQLStore) AddFAQ(ctx context.Context, item command.FAQTrigger) error {
+	item.ID = strings.TrimSpace(item.ID)
+	item.GroupJID = strings.TrimSpace(item.GroupJID)
+	item.Pattern = strings.TrimSpace(item.Pattern)
+	item.Response = strings.TrimSpace(item.Response)
+	if item.ID == "" || item.GroupJID == "" || item.Pattern == "" || item.Response == "" {
+		return errors.New("faq id, group, pattern, and response are required")
+	}
+	if item.TriggerType != "regex" {
+		item.TriggerType = "keyword"
+	}
+	if item.CreatedAt == 0 {
+		item.CreatedAt = time.Now().Unix()
+	}
+	aliasesJSON, err := json.Marshal(item.Aliases)
+	if err != nil {
+		return fmt.Errorf("marshal faq aliases: %w", err)
+	}
+	if _, err := s.db.ExecContext(ctx, s.rebind(`
+		INSERT INTO sonicos_faq (id, group_jid, trigger_type, pattern, aliases, response, created_by, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT (id) DO UPDATE SET
+			trigger_type = excluded.trigger_type,
+			pattern = excluded.pattern,
+			aliases = excluded.aliases,
+			response = excluded.response
+	`), item.ID, item.GroupJID, item.TriggerType, item.Pattern, string(aliasesJSON), item.Response, item.CreatedBy, item.CreatedAt); err != nil {
+		return fmt.Errorf("add faq: %w", err)
+	}
+	s.cacheMu.Lock()
+	delete(s.faqCache, item.GroupJID)
+	s.cacheMu.Unlock()
+	return nil
+}
+
+func (s *SQLStore) ListFAQ(ctx context.Context, groupJID string) ([]command.FAQTrigger, error) {
+	groupJID = strings.TrimSpace(groupJID)
+	if groupJID == "" {
+		return nil, nil
+	}
+	now := time.Now()
+	s.cacheMu.RLock()
+	if s.faqCache != nil {
+		if entry, ok := s.faqCache[groupJID]; ok && now.Before(entry.expiresAt) {
+			out := append([]command.FAQTrigger(nil), entry.items...)
+			s.cacheMu.RUnlock()
+			return out, nil
+		}
+	}
+	s.cacheMu.RUnlock()
+
+	rows, err := s.db.QueryContext(ctx, s.rebind(`
+		SELECT id, group_jid, trigger_type, pattern, aliases, response, created_by, created_at
+		FROM sonicos_faq
+		WHERE group_jid = ?
+		ORDER BY created_at ASC, id ASC
+	`), groupJID)
+	if err != nil {
+		return nil, fmt.Errorf("list faq: %w", err)
+	}
+	defer rows.Close()
+
+	var items []command.FAQTrigger
+	for rows.Next() {
+		var item command.FAQTrigger
+		var rawAliases string
+		if err := rows.Scan(&item.ID, &item.GroupJID, &item.TriggerType, &item.Pattern, &rawAliases, &item.Response, &item.CreatedBy, &item.CreatedAt); err != nil {
+			return nil, fmt.Errorf("scan faq: %w", err)
+		}
+		if strings.TrimSpace(rawAliases) != "" {
+			_ = json.Unmarshal([]byte(rawAliases), &item.Aliases)
+		}
+		items = append(items, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate faq: %w", err)
+	}
+
+	s.cacheMu.Lock()
+	if s.faqCache == nil {
+		s.faqCache = make(map[string]cachedFAQ)
+	}
+	pruneCacheMap(s.faqCache, func(v cachedFAQ) time.Time { return v.expiresAt }, now)
+	s.faqCache[groupJID] = cachedFAQ{
+		items:     append([]command.FAQTrigger(nil), items...),
+		expiresAt: now.Add(sqlCacheTTL),
+	}
+	s.cacheMu.Unlock()
+	return items, nil
+}
+
+func (s *SQLStore) DeleteFAQ(ctx context.Context, groupJID, idOrPattern string) (bool, error) {
+	groupJID = strings.TrimSpace(groupJID)
+	target := strings.ToLower(strings.TrimSpace(idOrPattern))
+	if groupJID == "" || target == "" {
+		return false, nil
+	}
+	items, err := s.ListFAQ(ctx, groupJID)
+	if err != nil {
+		return false, err
+	}
+	var matchedID string
+	for _, it := range items {
+		if strings.ToLower(it.ID) == target || strings.HasPrefix(strings.ToLower(it.ID), target) || strings.ToLower(it.Pattern) == target {
+			matchedID = it.ID
+			break
+		}
+	}
+	if matchedID == "" {
+		return false, nil
+	}
+	res, err := s.db.ExecContext(ctx, s.rebind(`
+		DELETE FROM sonicos_faq WHERE group_jid = ? AND id = ?
+	`), groupJID, matchedID)
+	if err != nil {
+		return false, fmt.Errorf("delete faq: %w", err)
+	}
+	n, _ := res.RowsAffected()
+	if n > 0 {
+		s.cacheMu.Lock()
+		delete(s.faqCache, groupJID)
+		s.cacheMu.Unlock()
+	}
+	return n > 0, nil
+}
+
+func (s *SQLStore) UpsertScheduledAction(ctx context.Context, a command.ScheduledAction) error {
+	a.GroupJID = strings.TrimSpace(a.GroupJID)
+	a.Action = strings.ToLower(strings.TrimSpace(a.Action))
+	if a.GroupJID == "" || a.Action == "" {
+		return errors.New("scheduled action group and action are required")
+	}
+	if a.ID == "" {
+		a.ID = a.GroupJID + ":" + a.Action
+	}
+	if a.CreatedAt == 0 {
+		a.CreatedAt = time.Now().Unix()
+	}
+	if _, err := s.db.ExecContext(ctx, s.rebind(`
+		INSERT INTO sonicos_scheduled_actions (id, group_jid, action, fire_at, interval_sec, created_by, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT (id) DO UPDATE SET
+			group_jid = excluded.group_jid,
+			action = excluded.action,
+			fire_at = excluded.fire_at,
+			interval_sec = excluded.interval_sec,
+			created_by = excluded.created_by
+	`), a.ID, a.GroupJID, a.Action, a.FireAt, a.IntervalSec, a.CreatedBy, a.CreatedAt); err != nil {
+		return fmt.Errorf("upsert scheduled action: %w", err)
+	}
+	return nil
+}
+
+func (s *SQLStore) ListScheduledActions(ctx context.Context, groupJID string) ([]command.ScheduledAction, error) {
+	rows, err := s.db.QueryContext(ctx, s.rebind(`
+		SELECT id, group_jid, action, fire_at, interval_sec, created_by, created_at
+		FROM sonicos_scheduled_actions
+		WHERE group_jid = ?
+		ORDER BY fire_at ASC
+	`), strings.TrimSpace(groupJID))
+	if err != nil {
+		return nil, fmt.Errorf("list scheduled actions: %w", err)
+	}
+	defer rows.Close()
+
+	var out []command.ScheduledAction
+	for rows.Next() {
+		var a command.ScheduledAction
+		if err := rows.Scan(&a.ID, &a.GroupJID, &a.Action, &a.FireAt, &a.IntervalSec, &a.CreatedBy, &a.CreatedAt); err != nil {
+			return nil, fmt.Errorf("scan scheduled action: %w", err)
+		}
+		out = append(out, a)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate scheduled actions: %w", err)
+	}
+	return out, nil
+}
+
+func (s *SQLStore) DeleteScheduledAction(ctx context.Context, groupJID, action string) (bool, error) {
+	groupJID = strings.TrimSpace(groupJID)
+	action = strings.ToLower(strings.TrimSpace(action))
+	if groupJID == "" || action == "" {
+		return false, nil
+	}
+	res, err := s.db.ExecContext(ctx, s.rebind(`
+		DELETE FROM sonicos_scheduled_actions WHERE group_jid = ? AND action = ?
+	`), groupJID, action)
+	if err != nil {
+		return false, fmt.Errorf("delete scheduled action: %w", err)
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
+func (s *SQLStore) PopDueScheduledActions(ctx context.Context, nowUnix int64, limit int) ([]command.ScheduledAction, error) {
+	if limit <= 0 {
+		limit = 20
+	}
+	rows, err := s.db.QueryContext(ctx, s.rebind(`
+		SELECT id, group_jid, action, fire_at, interval_sec, created_by, created_at
+		FROM sonicos_scheduled_actions
+		WHERE fire_at <= ?
+		ORDER BY fire_at ASC
+		LIMIT ?
+	`), nowUnix, limit)
+	if err != nil {
+		return nil, fmt.Errorf("query due scheduled actions: %w", err)
+	}
+	var candidates []command.ScheduledAction
+	for rows.Next() {
+		var a command.ScheduledAction
+		if err := rows.Scan(&a.ID, &a.GroupJID, &a.Action, &a.FireAt, &a.IntervalSec, &a.CreatedBy, &a.CreatedAt); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("scan due scheduled action: %w", err)
+		}
+		candidates = append(candidates, a)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, fmt.Errorf("iterate due scheduled actions: %w", err)
+	}
+	rows.Close()
+
+	var popped []command.ScheduledAction
+	for _, a := range candidates {
+		if a.IntervalSec <= 0 {
+			res, err := s.db.ExecContext(ctx, s.rebind(`
+				DELETE FROM sonicos_scheduled_actions WHERE id = ? AND fire_at = ?
+			`), a.ID, a.FireAt)
+			if err != nil {
+				continue
+			}
+			if n, _ := res.RowsAffected(); n > 0 {
+				popped = append(popped, a)
+			}
+			continue
+		}
+		nextFire := a.FireAt + a.IntervalSec
+		for nextFire <= nowUnix {
+			nextFire += a.IntervalSec
+		}
+		res, err := s.db.ExecContext(ctx, s.rebind(`
+			UPDATE sonicos_scheduled_actions SET fire_at = ? WHERE id = ? AND fire_at = ?
+		`), nextFire, a.ID, a.FireAt)
+		if err != nil {
+			continue
+		}
+		if n, _ := res.RowsAffected(); n > 0 {
+			popped = append(popped, a)
+		}
+	}
+	return popped, nil
 }

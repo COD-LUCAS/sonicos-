@@ -357,6 +357,7 @@ func TestProcessorDisabledChatGroupAndDMSilencesAllExceptBotRescue(t *testing.T)
 	reg := NewRegistry()
 	pingCalls := 0
 	botCalls := 0
+	botStatusCalls := 0
 	_ = reg.Register(Command{
 		Name: "ping",
 		Handler: func(ctx context.Context, _ Message, _ []string, reply ReplyFunc) error {
@@ -370,6 +371,14 @@ func TestProcessorDisabledChatGroupAndDMSilencesAllExceptBotRescue(t *testing.T)
 		Handler: func(ctx context.Context, _ Message, _ []string, reply ReplyFunc) error {
 			botCalls++
 			return reply(ctx, Reply{Text: "bot ok"})
+		},
+	})
+	_ = reg.Register(Command{
+		Name:       "botstatus",
+		Permission: string(PermSudo),
+		Handler: func(ctx context.Context, _ Message, _ []string, reply ReplyFunc) error {
+			botStatusCalls++
+			return reply(ctx, Reply{Text: "botstatus ok"})
 		},
 	})
 	watcherCalls := 0
@@ -417,17 +426,22 @@ func TestProcessorDisabledChatGroupAndDMSilencesAllExceptBotRescue(t *testing.T)
 		t.Fatalf("expected full silence in disabled chats, got ping=%d watch=%d poll=%d replies=%d", pingCalls, watcherCalls, pollCalls, len(replies))
 	}
 
-	// Non-authorized user cannot run !bot in a disabled chat.
+	// Non-authorized user cannot run !bot or !botstatus in a disabled chat.
 	if err := proc.Handle(context.Background(), Message{
 		ID: "d7", Chat: "1203630001@g.us", Group: true, Sender: "15559999999@s.whatsapp.net", Text: "!bot on", ModerationStore: store,
 	}, collect); err != nil {
 		t.Fatalf("Handle d7: %v", err)
 	}
-	if botCalls != 0 || len(replies) != 0 {
-		t.Fatalf("stranger must stay silenced on !bot in disabled chat, got botCalls=%d replies=%d", botCalls, len(replies))
+	if err := proc.Handle(context.Background(), Message{
+		ID: "d7b", Chat: "1203630001@g.us", Group: true, Sender: "15559999999@s.whatsapp.net", Text: "!botstatus", ModerationStore: store,
+	}, collect); err != nil {
+		t.Fatalf("Handle d7b: %v", err)
+	}
+	if botCalls != 0 || botStatusCalls != 0 || len(replies) != 0 {
+		t.Fatalf("stranger must stay silenced on !bot/!botstatus in disabled chat, got botCalls=%d botStatusCalls=%d replies=%d", botCalls, botStatusCalls, len(replies))
 	}
 
-	// Owner can still run !bot on inside the disabled chat to rescue it.
+	// Owner can still run !bot on and !botstatus inside the disabled chat.
 	if err := proc.Handle(context.Background(), Message{
 		ID: "d8", Chat: "1203630001@g.us", Group: true, Sender: "15550001111@s.whatsapp.net", Text: "!bot on", ModerationStore: store,
 	}, collect); err != nil {
@@ -435,6 +449,14 @@ func TestProcessorDisabledChatGroupAndDMSilencesAllExceptBotRescue(t *testing.T)
 	}
 	if botCalls != 1 {
 		t.Fatalf("expected owner !bot rescue call, got %d", botCalls)
+	}
+	if err := proc.Handle(context.Background(), Message{
+		ID: "d9", Chat: "1203630001@g.us", Group: true, Sender: "15550001111@s.whatsapp.net", Text: "!botstatus", ModerationStore: store,
+	}, collect); err != nil {
+		t.Fatalf("Handle d9: %v", err)
+	}
+	if botStatusCalls != 1 {
+		t.Fatalf("expected owner !botstatus rescue call, got %d", botStatusCalls)
 	}
 }
 

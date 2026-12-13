@@ -140,8 +140,70 @@ type GroupShields struct {
 	AntiSpam         bool     `json:"anti_spam"`
 	AntiStickerFlood bool     `json:"anti_sticker_flood"`
 	AntiRaid         bool     `json:"anti_raid"`
+	AntiTag          bool     `json:"anti_tag"`
+	AntiTagLimit     int      `json:"anti_tag_limit"`
+	AntiTagMode      string   `json:"anti_tag_mode"`
+	AntiForeign      bool     `json:"anti_foreign"`
+	AntiForeignAllow []string `json:"anti_foreign_allow,omitempty"`
+	AntiDemote       bool     `json:"anti_demote"`
+	AntiPromote      bool     `json:"anti_promote"`
+	TopDigest        string   `json:"top_digest"`
 	AutoDL           bool     `json:"auto_dl"`
 	AIChatEnabled    bool     `json:"ai_chat_enabled"`
+}
+
+type AFKEntry struct {
+	UserID string `json:"user_id"`
+	Reason string `json:"reason"`
+	Since  int64  `json:"since"`
+}
+
+type AFKStore interface {
+	SetAFK(ctx context.Context, userID, reason string, since int64) error
+	GetAFK(ctx context.Context, userID string) (AFKEntry, bool, error)
+	ClearAFK(ctx context.Context, userID string) (bool, error)
+}
+
+type FAQTrigger struct {
+	ID          string   `json:"id"`
+	GroupJID    string   `json:"group_jid"`
+	TriggerType string   `json:"trigger_type"` // "keyword" or "regex"
+	Pattern     string   `json:"pattern"`
+	Aliases     []string `json:"aliases,omitempty"`
+	Response    string   `json:"response"`
+	CreatedBy   string   `json:"created_by,omitempty"`
+	CreatedAt   int64    `json:"created_at"`
+}
+
+type FAQStore interface {
+	AddFAQ(ctx context.Context, item FAQTrigger) error
+	ListFAQ(ctx context.Context, groupJID string) ([]FAQTrigger, error)
+	DeleteFAQ(ctx context.Context, groupJID, idOrPattern string) (bool, error)
+}
+
+type ScheduledAction struct {
+	ID          string `json:"id"`
+	GroupJID    string `json:"group_jid"`
+	Action      string `json:"action"` // "mute", "unmute", "top_daily", "top_weekly"
+	FireAt      int64  `json:"fire_at"`
+	IntervalSec int64  `json:"interval_sec"`
+	CreatedBy   string `json:"created_by,omitempty"`
+	CreatedAt   int64  `json:"created_at"`
+}
+
+type ScheduledActionStore interface {
+	UpsertScheduledAction(ctx context.Context, a ScheduledAction) error
+	ListScheduledActions(ctx context.Context, groupJID string) ([]ScheduledAction, error)
+	DeleteScheduledAction(ctx context.Context, groupJID, action string) (bool, error)
+	PopDueScheduledActions(ctx context.Context, nowUnix int64, limit int) ([]ScheduledAction, error)
+}
+
+type AccountService interface {
+	PinMessage(ctx context.Context, chatJID, senderJID, messageID string, fromMe bool, pin bool, durationSec uint32) error
+	JoinGroupByLink(ctx context.Context, codeOrURL string) (string, error)
+	SetSelfPhoto(ctx context.Context, jpegData []byte) error
+	GetPrivacySettings(ctx context.Context) (map[string]string, error)
+	SetPrivacySetting(ctx context.Context, setting, value string) (map[string]string, error)
 }
 
 type StagedMedia struct {
@@ -184,6 +246,7 @@ type Message struct {
 	QuotedMedia               MediaSource
 	StickerAudioSource        MediaSource
 	GroupService              GroupService
+	AccountService            AccountService
 	ModerationStore           ModerationStore
 	WelcomeService            WelcomeService
 	ProfileLookup             ProfileLookup

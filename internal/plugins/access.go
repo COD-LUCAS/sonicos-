@@ -45,9 +45,17 @@ func init() {
 		{
 			Name:        "bot",
 			Category:    "Control",
-			Description: "Control bot access per chat/group: !bot <on|off|private|public|status|list> [number|jid]",
+			Description: "Control bot access per chat/group: !bot <on|off|private|public|status|groups|list> [number|jid]",
 			Permission:  string(command.PermSudo),
 			Handler:     botToggleCmd,
+		},
+		{
+			Name:        "botstatus",
+			Aliases:     []string{"groupstatus", "gstatus", "groups"},
+			Category:    "Control",
+			Description: "Show bot ON/OFF & public/private status across all groups: !botstatus [public|private|on|off|search]",
+			Permission:  string(command.PermSudo),
+			Handler:     botGroupStatusCmd,
 		},
 		{
 			Name:        "getjid",
@@ -354,6 +362,13 @@ func botToggleCmd(ctx context.Context, msg command.Message, args []string, reply
 
 	switch action {
 	case "status":
+		if len(args) > 1 {
+			sub := strings.ToLower(strings.TrimSpace(args[1]))
+			if sub == "all" || sub == "groups" {
+				return botGroupStatusCmd(ctx, msg, nil, reply)
+			}
+			return botGroupStatusCmd(ctx, msg, args[1:], reply)
+		}
 		enabled := true
 		sudoOnly := false
 		for _, chatKey := range currentChatKeys(msg) {
@@ -376,10 +391,13 @@ func botToggleCmd(ctx context.Context, msg command.Message, args []string, reply
 		}
 		return reply(ctx, command.Reply{
 			Text: fmt.Sprintf(
-				"*BOT CHAT STATUS*\n%s\n\n> *Chat Type:* %s\n> *Bot Here:* %s\n> *Access Here:* %s\n> *Global Mode:* %s\n\n`■ SONICOS · CONTROL`",
-				helpMenuRule, scope, boolLabel(enabled, "ON", "OFF"), accessHere, strings.ToUpper(owner.Mode()),
+				"*BOT CHAT STATUS*\n%s\n\n> *Chat Type:* %s\n> *Bot Here:* %s\n> *Access Here:* %s\n> *Global Mode:* %s\n\n_Run `%sbotstatus` to see all groups (public, private, on, off)._\n\n`■ SONICOS · CONTROL`",
+				helpMenuRule, scope, boolLabel(enabled, "ON", "OFF"), accessHere, strings.ToUpper(owner.Mode()), botPrefix(),
 			),
 		})
+
+	case "groups", "all":
+		return botGroupStatusCmd(ctx, msg, args[1:], reply)
 
 	case "list", "disabled", "private-list":
 		disabledChats, err := msg.ModerationStore.ListDisabledChats(ctx)
@@ -540,9 +558,268 @@ func botToggleCmd(ctx context.Context, msg command.Message, args []string, reply
 
 	default:
 		return reply(ctx, command.Reply{
-			Text: fmt.Sprintf("Usage: `%sbot <on|off|private|public|status|list> [number|group-jid]`", botPrefix()),
+			Text: fmt.Sprintf("Usage: `%sbot <on|off|private|public|status|groups|list> [number|group-jid]`", botPrefix()),
 		})
 	}
+}
+
+type groupStatusEntry struct {
+	jid      string
+	name     string
+	disabled bool
+	private  bool
+	isHere   bool
+}
+
+func botGroupStatusCmd(ctx context.Context, msg command.Message, args []string, reply command.ReplyFunc) error {
+	disabledSet, privateSet, specialDMCount, err := loadChatAccessSets(ctx, msg.ModerationStore)
+	if err != nil {
+		slog.Error("load chat access sets for botstatus", "error", err)
+		return reply(ctx, command.Reply{Text: "Couldn't load group status settings right now."})
+	}
+
+	groups, liveUnavailable := loadGroupsForStatus(ctx, msg, disabledSet, privateSet)
+	currentKey := strings.ToLower(strings.TrimSpace(canonicalChatKey(msg)))
+
+	rawFilter := strings.TrimSpace(strings.Join(args, " "))
+	filterLow := strings.ToLower(rawFilter)
+	filterMode := ""
+	switch filterLow {
+	case "", "all", "groups":
+		filterMode = "all"
+	case "public":
+		filterMode = "public"
+	case "private":
+		filterMode = "private"
+	case "on", "enabled":
+		filterMode = "on"
+	case "off", "disabled":
+		filterMode = "off"
+	default:
+		filterMode = "search"
+	}
+
+	var allEntries []groupStatusEntry
+	var publicCount, privateCount, offCount int
+	for _, g := range groups {
+		jid := strings.TrimSpace(g.JID)
+		key := strings.ToLower(jid)
+		_, off := disabledSet[key]
+		_, priv := privateSet[key]
+		name := strings.TrimSpace(g.Name)
+		if name == "" {
+			name = "Unnamed Group"
+		}
+		entry := groupStatusEntry{
+			jid:      jid,
+			name:     name,
+			disabled: off,
+			private:  priv,
+			isHere:   currentKey != "" && key == currentKey,
+		}
+		switch {
+		case off:
+			offCount++
+		case priv:
+			privateCount++
+		default:
+			publicCount++
+		}
+		allEntries = append(allEntries, entry)
+	}
+
+	var pubLines, privLines, offLines []string
+	var privOnlyLines []string
+	shown := 0
+	for _, e := range allEntries {
+		if filterMode == "search" {
+			if !strings.Contains(strings.ToLower(e.name), filterLow) && !strings.Contains(strings.ToLower(e.jid), filterLow) {
+				continue
+			}
+		}
+		switch filterMode {
+		case "public":
+			if !e.disabled && !e.private {
+				pubLines = append(pubLines, formatGroupStatusLine(e, ""))
+				shown++
+			}
+		case "private":
+			if e.private {
+				tag := ""
+				if e.disabled {
+					tag = " [OFF]"
+				}
+				privOnlyLines = append(privOnlyLines, formatGroupStatusLine(e, tag))
+				shown++
+			}
+		case "on":
+			if !e.disabled {
+				if e.private {
+					privLines = append(privLines, formatGroupStatusLine(e, ""))
+				} else {
+					pubLines = append(pubLines, formatGroupStatusLine(e, ""))
+				}
+				shown++
+			}
+		case "off":
+			if e.disabled {
+				tag := ""
+				if e.private {
+					tag = " [PRIVATE]"
+				}
+				offLines = append(offLines, formatGroupStatusLine(e, tag))
+				shown++
+			}
+		default:
+			switch {
+			case e.disabled:
+				tag := ""
+				if e.private {
+					tag = " [PRIVATE]"
+				}
+				offLines = append(offLines, formatGroupStatusLine(e, tag))
+			case e.private:
+				privLines = append(privLines, formatGroupStatusLine(e, ""))
+			default:
+				pubLines = append(pubLines, formatGroupStatusLine(e, ""))
+			}
+			shown++
+		}
+	}
+
+	var b strings.Builder
+	total := len(allEntries)
+	if filterMode == "all" {
+		fmt.Fprintf(&b, "*BOT GROUP STATUS (%d Groups)*\n%s\n\n", total, helpMenuRule)
+	} else {
+		fmt.Fprintf(&b, "*BOT GROUP STATUS — %s (%d/%d)*\n%s\n\n", strings.ToUpper(rawFilter), shown, total, helpMenuRule)
+	}
+
+	if owner.IsPrivate() {
+		b.WriteString("> *Global Mode:* PRIVATE ⚠️ _(overrides public groups)_\n")
+	} else {
+		b.WriteString("> *Global Mode:* PUBLIC\n")
+	}
+	fmt.Fprintf(&b, "> *Summary:* 🟢 %d Public  ·  🔒 %d Private  ·  🔇 %d Off\n", publicCount, privateCount, offCount)
+
+	if liveUnavailable {
+		b.WriteString("\n_Note: Live joined-group listing is unavailable; showing saved disabled/private groups only._\n")
+	}
+
+	switch {
+	case total == 0:
+		b.WriteString("\n_The bot is not in any groups yet._\n")
+	case shown == 0:
+		fmt.Fprintf(&b, "\n_No groups matched filter %q._\n", rawFilter)
+	default:
+		if filterMode == "private" {
+			appendGroupStatusSection(&b, fmt.Sprintf("🔒 PRIVATE (%d)", len(privOnlyLines)), privOnlyLines)
+		} else {
+			pubHeader := fmt.Sprintf("🟢 ON · PUBLIC (%d)", len(pubLines))
+			if owner.IsPrivate() && len(pubLines) > 0 {
+				pubHeader += " _(overridden by Global PRIVATE)_"
+			}
+			appendGroupStatusSection(&b, pubHeader, pubLines)
+			appendGroupStatusSection(&b, fmt.Sprintf("🔒 ON · PRIVATE (%d)", len(privLines)), privLines)
+			appendGroupStatusSection(&b, fmt.Sprintf("🔇 OFF (%d)", len(offLines)), offLines)
+		}
+	}
+
+	p := botPrefix()
+	if specialDMCount > 0 {
+		fmt.Fprintf(&b, "\n_Also: %d disabled/private DM(s) — run `%sbot list` to view._", specialDMCount, p)
+	}
+	fmt.Fprintf(&b, "\n_Manage: `%sbot on|off|public|private <jid>` · Filter: `%sbotstatus public|private|on|off`_", p, p)
+	return reply(ctx, command.Reply{Text: b.String()})
+}
+
+func loadChatAccessSets(ctx context.Context, store command.ModerationStore) (disabledSet, privateSet map[string]struct{}, specialDMCount int, err error) {
+	disabledSet = make(map[string]struct{})
+	privateSet = make(map[string]struct{})
+	if store == nil {
+		return disabledSet, privateSet, 0, nil
+	}
+	disabled, err := store.ListDisabledChats(ctx)
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	privates, err := store.ListPrivateChats(ctx)
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	specialDMs := make(map[string]struct{})
+	for _, jid := range disabled {
+		key := strings.ToLower(strings.TrimSpace(jid))
+		if key == "" {
+			continue
+		}
+		disabledSet[key] = struct{}{}
+		if !strings.HasSuffix(key, "@g.us") {
+			specialDMs[key] = struct{}{}
+		}
+	}
+	for _, jid := range privates {
+		key := strings.ToLower(strings.TrimSpace(jid))
+		if key == "" {
+			continue
+		}
+		privateSet[key] = struct{}{}
+		if !strings.HasSuffix(key, "@g.us") {
+			specialDMs[key] = struct{}{}
+		}
+	}
+	return disabledSet, privateSet, len(specialDMs), nil
+}
+
+func loadGroupsForStatus(ctx context.Context, msg command.Message, disabledSet, privateSet map[string]struct{}) (groups []command.GroupInfo, liveUnavailable bool) {
+	if msg.GroupService != nil {
+		joined, err := msg.GroupService.ListJoined(ctx)
+		if err == nil {
+			sort.Slice(joined, func(i, j int) bool {
+				ni := strings.ToLower(strings.TrimSpace(joined[i].Name))
+				nj := strings.ToLower(strings.TrimSpace(joined[j].Name))
+				if ni != nj {
+					return ni < nj
+				}
+				return joined[i].JID < joined[j].JID
+			})
+			return joined, false
+		}
+		slog.Error("list joined groups for botstatus", "error", err)
+	}
+
+	known := make(map[string]struct{})
+	for key := range disabledSet {
+		if strings.HasSuffix(key, "@g.us") {
+			known[key] = struct{}{}
+		}
+	}
+	for key := range privateSet {
+		if strings.HasSuffix(key, "@g.us") {
+			known[key] = struct{}{}
+		}
+	}
+	out := make([]command.GroupInfo, 0, len(known))
+	for key := range known {
+		out = append(out, command.GroupInfo{JID: key})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].JID < out[j].JID })
+	return out, true
+}
+
+func formatGroupStatusLine(e groupStatusEntry, extraTag string) string {
+	hereTag := ""
+	if e.isHere {
+		hereTag = " _(this chat)_"
+	}
+	return fmt.Sprintf("> • *%s*%s%s — `%s`", e.name, extraTag, hereTag, e.jid)
+}
+
+func appendGroupStatusSection(b *strings.Builder, heading string, lines []string) {
+	if len(lines) == 0 {
+		return
+	}
+	fmt.Fprintf(b, "\n── *%s* ──\n%s\n", heading, strings.Join(lines, "\n"))
 }
 
 func splitChatsWithLabels(ctx context.Context, msg command.Message, chats []string) (groups, dms []string) {
@@ -768,7 +1045,7 @@ func toggleCommandCmd(ctx context.Context, msg command.Message, args []string, r
 	}
 
 	switch resolved {
-	case "bot", "toggle", "mode", "sudo", "private", "public":
+	case "bot", "toggle", "mode", "sudo", "private", "public", "botstatus":
 		return reply(ctx, command.Reply{Text: fmt.Sprintf("Command `%s%s` cannot be disabled so admins can't get locked out.", p, resolved)})
 	}
 

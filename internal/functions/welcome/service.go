@@ -85,7 +85,7 @@ func NewService(client *whatsmeow.Client, store SettingsStore, logger *slog.Logg
 }
 
 func (s *Service) HandleGroupInfo(ctx context.Context, evt *events.GroupInfo) error {
-	if s == nil || s.client == nil || s.store == nil || evt == nil || (len(evt.Join) == 0 && len(evt.Leave) == 0) {
+	if s == nil || s.client == nil || s.store == nil || evt == nil || (len(evt.Join) == 0 && len(evt.Leave) == 0 && len(evt.Promote) == 0 && len(evt.Demote) == 0) {
 		return nil
 	}
 	if owner.IsPrivate() {
@@ -107,9 +107,15 @@ func (s *Service) HandleGroupInfo(ctx context.Context, evt *events.GroupInfo) er
 		return groupInfo
 	}
 
+	if (len(evt.Promote) > 0 || len(evt.Demote) > 0) && modStore != nil {
+		s.checkAdminGuard(ctx, evt, modStore, ensureGroupInfo)
+	}
+
 	if len(evt.Join) > 0 {
+		var kickedByAntiForeign map[string]bool
 		if modStore != nil {
 			s.checkAntiRaid(ctx, evt, modStore, ensureGroupInfo)
+			kickedByAntiForeign = s.checkAntiForeign(ctx, evt, modStore, ensureGroupInfo)
 		}
 
 		settings, err := s.store.GetWelcomeSettings(ctx, groupJID)
@@ -120,7 +126,7 @@ func (s *Service) HandleGroupInfo(ctx context.Context, evt *events.GroupInfo) er
 			groupName := groupNameFrom(gi, evt)
 			groupIcon := s.getGroupIcon(ctx, evt.JID, gi)
 			for _, joinJID := range evt.Join {
-				if s.isSelf(joinJID) {
+				if s.isSelf(joinJID) || kickedByAntiForeign[joinJID.ToNonAD().String()] {
 					continue
 				}
 				nameHint := joinNotifyHint(evt, joinJID)
@@ -213,6 +219,170 @@ func (s *Service) checkAntiRaid(ctx context.Context, evt *events.GroupInfo, modS
 	if _, err := s.client.SendMessage(ctx, evt.JID, &waE2E.Message{ExtendedTextMessage: msg}); err != nil {
 		s.logger.Warn("anti-raid admin alert failed", "group", evt.JID.String(), "error", err)
 	}
+}
+
+func (s *Service) checkAntiForeign(ctx context.Context, evt *events.GroupInfo, modStore command.ModerationStore, ensureGroupInfo func() *types.GroupInfo) map[string]bool {
+	shields, err := modStore.GetShields(ctx, evt.JID.String())
+	if err != nil || !shields.AntiForeign || len(shields.AntiForeignAllow) == 0 {
+		return nil
+	}
+	gi := ensureGroupInfo()
+	var toKick []types.JID
+	kicked := make(map[string]bool)
+
+	for _, joinJID := range evt.Join {
+		nonAD := joinJID.ToNonAD()
+		if nonAD.IsEmpty() || s.isSelf(nonAD) {
+			continue
+		}
+		phoneDigits := ""
+		phoneJIDStr := ""
+		isAdmin := false
+		if gi != nil {
+			for _, p := range gi.Participants {
+				if p.JID.ToNonAD() == nonAD || p.LID.ToNonAD() == nonAD {
+					isAdmin = p.IsAdmin || p.IsSuperAdmin
+					if !p.PhoneNumber.IsEmpty() {
+						phoneJIDStr = p.PhoneNumber.ToNonAD().String()
+						phoneDigits = digitsOnly(p.PhoneNumber.User)
+					} else if p.JID.Server == types.DefaultUserServer {
+						phoneJIDStr = p.JID.ToNonAD().String()
+						phoneDigits = digitsOnly(p.JID.User)
+					}
+					break
+				}
+			}
+		}
+		if phoneDigits == "" && nonAD.Server == types.DefaultUserServer {
+			phoneJIDStr = nonAD.String()
+			phoneDigits = digitsOnly(nonAD.User)
+		}
+		if phoneDigits == "" && nonAD.Server == types.HiddenUserServer && s.client.Store != nil && s.client.Store.LIDs != nil {
+			if pn, lerr := s.client.Store.LIDs.GetPNForLID(ctx, nonAD); lerr == nil && !pn.IsEmpty() {
+				phoneJIDStr = pn.ToNonAD().String()
+				phoneDigits = digitsOnly(pn.User)
+			}
+		}
+		if isAdmin || owner.IsAuthorized(false, nonAD.String(), phoneJIDStr) {
+			continue
+		}
+		if phoneDigits == "" {
+			continue
+		}
+		allowed := false
+		for _, code := range shields.AntiForeignAllow {
+			c := digitsOnly(code)
+			if c != "" && strings.HasPrefix(phoneDigits, c) {
+				allowed = true
+				break
+			}
+		}
+		if !allowed {
+			toKick = append(toKick, nonAD)
+			kicked[nonAD.String()] = true
+		}
+	}
+	if len(toKick) == 0 {
+		return nil
+	}
+	if _, err := s.client.UpdateGroupParticipants(ctx, evt.JID, toKick, whatsmeow.ParticipantChangeRemove); err != nil {
+		s.logger.Warn("anti-foreign remove failed", "group", evt.JID.String(), "error", err)
+		return nil
+	}
+	var tags []string
+	var mentions []string
+	for _, j := range toKick {
+		tags = append(tags, "@"+j.User)
+		mentions = append(mentions, j.String())
+	}
+	text := fmt.Sprintf("🌍 *Anti-Foreign Shield*: Removed %s (allowed country codes: %s).", strings.Join(tags, ", "), strings.Join(shields.AntiForeignAllow, ", "))
+	_, _ = s.client.SendMessage(ctx, evt.JID, &waE2E.Message{
+		ExtendedTextMessage: &waE2E.ExtendedTextMessage{
+			Text:        proto.String(text),
+			ContextInfo: &waE2E.ContextInfo{MentionedJID: mentions},
+		},
+	})
+	return kicked
+}
+
+func (s *Service) checkAdminGuard(ctx context.Context, evt *events.GroupInfo, modStore command.ModerationStore, ensureGroupInfo func() *types.GroupInfo) {
+	shields, err := modStore.GetShields(ctx, evt.JID.String())
+	if err != nil || (!shields.AntiDemote && !shields.AntiPromote) {
+		return
+	}
+	actor := types.EmptyJID
+	if evt.Sender != nil {
+		actor = evt.Sender.ToNonAD()
+	}
+	actorPN := types.EmptyJID
+	if evt.SenderPN != nil {
+		actorPN = evt.SenderPN.ToNonAD()
+	}
+	if (!actor.IsEmpty() && s.isSelf(actor)) || (!actorPN.IsEmpty() && s.isSelf(actorPN)) {
+		return
+	}
+	if owner.IsAuthorized(false, actor.String(), actorPN.String()) {
+		return
+	}
+	gi := ensureGroupInfo()
+	if gi != nil && !gi.OwnerJID.IsEmpty() {
+		ownerNonAD := gi.OwnerJID.ToNonAD()
+		if actor == ownerNonAD || actorPN == ownerNonAD {
+			return
+		}
+	}
+
+	if len(evt.Demote) > 0 && shields.AntiDemote {
+		var targets []types.JID
+		for _, j := range evt.Demote {
+			nonAD := j.ToNonAD()
+			if !nonAD.IsEmpty() && !s.isSelf(nonAD) {
+				targets = append(targets, nonAD)
+			}
+		}
+		if len(targets) > 0 {
+			if _, err := s.client.UpdateGroupParticipants(ctx, evt.JID, targets, whatsmeow.ParticipantChangePromote); err != nil {
+				s.logger.Warn("anti-demote revert failed", "group", evt.JID.String(), "error", err)
+			} else {
+				_, _ = s.client.SendMessage(ctx, evt.JID, &waE2E.Message{
+					ExtendedTextMessage: &waE2E.ExtendedTextMessage{
+						Text: proto.String("🛡️ *Anti-Demote Guard*: Unauthorized admin demotion has been reverted."),
+					},
+				})
+			}
+		}
+	}
+
+	if len(evt.Promote) > 0 && shields.AntiPromote {
+		var targets []types.JID
+		for _, j := range evt.Promote {
+			nonAD := j.ToNonAD()
+			if !nonAD.IsEmpty() && !s.isSelf(nonAD) {
+				targets = append(targets, nonAD)
+			}
+		}
+		if len(targets) > 0 {
+			if _, err := s.client.UpdateGroupParticipants(ctx, evt.JID, targets, whatsmeow.ParticipantChangeDemote); err != nil {
+				s.logger.Warn("anti-promote revert failed", "group", evt.JID.String(), "error", err)
+			} else {
+				_, _ = s.client.SendMessage(ctx, evt.JID, &waE2E.Message{
+					ExtendedTextMessage: &waE2E.ExtendedTextMessage{
+						Text: proto.String("🛡️ *Anti-Promote Guard*: Unauthorized admin promotion has been reverted."),
+					},
+				})
+			}
+		}
+	}
+}
+
+func digitsOnly(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		if r >= '0' && r <= '9' {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
 }
 
 // SendWelcomePreview renders and sends a live welcome card for targetJID inside

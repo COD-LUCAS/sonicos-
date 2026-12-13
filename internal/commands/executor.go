@@ -185,7 +185,7 @@ func (p *Processor) checkAndDispatchCommand(ctx context.Context, prefix string, 
 
 	isAuthorized := owner.IsAuthorized(message.FromMe, message.Sender, message.SenderAlt)
 	if !isChatBotEnabled(ctx, message.ModerationStore, message.Chat, message.ChatAlt) {
-		if !(exists && cmd.Name == "bot" && isAuthorized) {
+		if !(exists && (cmd.Name == "bot" || cmd.Name == "botstatus") && isAuthorized) {
 			return true, nil
 		}
 	}
