@@ -64,12 +64,14 @@ type ModerationStore interface {
 	GetBotSetting(ctx context.Context, key string) (string, bool, error)
 	SetBotSetting(ctx context.Context, key, value string) error
 	ListDisabledChats(ctx context.Context) ([]string, error)
+	ListPrivateChats(ctx context.Context) ([]string, error)
 }
 
 type GroupConfig struct {
 	BotEnabled           bool     `json:"bot_enabled"`
 	ModerationEnabled    bool     `json:"moderation_enabled"`
 	AdminOnlyCommands    bool     `json:"admin_only_commands"`
+	SudoOnly             bool     `json:"sudo_only"`
 	DisabledCommands     []string `json:"disabled_commands"`
 	WelcomeTheme         string   `json:"welcome_theme"`
 	WelcomeAutoDeleteSec int      `json:"welcome_auto_delete_sec"`

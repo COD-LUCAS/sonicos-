@@ -136,7 +136,7 @@ var shortDesc = map[string]string{
 	"private":          "Switch bot to private mode",
 	"public":           "Switch bot to public mode",
 	"sudo":             "Manage sudo numbers",
-	"bot":              "Enable or disable bot per chat/DM",
+	"bot":              "Toggle bot on/off or private per chat",
 	"getjid":           "List all joined groups & JIDs",
 	"antidelete":       "Recover deleted messages & media",
 	"autovv":           "Auto-capture incoming view-once media",

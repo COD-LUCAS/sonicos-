@@ -228,6 +228,31 @@ func TestSQLStoreBotSettingsAndDisabledChats(t *testing.T) {
 	if !reflect.DeepEqual(disabled, []string{groupJID}) {
 		t.Fatalf("expected only group remaining disabled, got: %v", disabled)
 	}
+
+	if err := store.SetGroupConfigField(ctx, groupJID, "sudo_only", "1"); err != nil {
+		t.Fatalf("set sudo_only: %v", err)
+	}
+	cfg, err := store.GetGroupConfig(ctx, groupJID)
+	if err != nil || !cfg.SudoOnly {
+		t.Fatalf("expected SudoOnly persisted on GroupConfig, got cfg=%+v err=%v", cfg, err)
+	}
+	privates, err := store.ListPrivateChats(ctx)
+	if err != nil {
+		t.Fatalf("ListPrivateChats: %v", err)
+	}
+	if !reflect.DeepEqual(privates, []string{groupJID}) {
+		t.Fatalf("expected [%s] in ListPrivateChats, got %v", groupJID, privates)
+	}
+	if err := store.SetGroupConfigField(ctx, groupJID, "sudo_only", "0"); err != nil {
+		t.Fatalf("clear sudo_only: %v", err)
+	}
+	privates, err = store.ListPrivateChats(ctx)
+	if err != nil {
+		t.Fatalf("ListPrivateChats after clear: %v", err)
+	}
+	if len(privates) != 0 {
+		t.Fatalf("expected empty ListPrivateChats after clear, got %v", privates)
+	}
 }
 
 func TestSQLStoreExtendedShieldsInactiveAndMediaReminders(t *testing.T) {

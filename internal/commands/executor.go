@@ -95,6 +95,10 @@ func (p *Processor) Handle(parent context.Context, message Message, reply ReplyF
 	ctx, cancel := context.WithTimeout(parent, p.timeout)
 	defer cancel()
 
+	if !isAuthorized && isChatSudoOnly(ctx, message.ModerationStore, message.Chat, message.ChatAlt) {
+		return nil
+	}
+
 	key := message.Chat + ":" + message.ID
 	token, claimed, err := p.idempotency.Begin(ctx, key)
 	if err != nil {
@@ -285,6 +289,23 @@ func isChatBotEnabled(ctx context.Context, store ModerationStore, chat, chatAlt 
 		}
 	}
 	return true
+}
+
+func isChatSudoOnly(ctx context.Context, store ModerationStore, chat, chatAlt string) bool {
+	if store == nil {
+		return false
+	}
+	if chat != "" {
+		if cfg, err := store.GetGroupConfig(ctx, chat); err == nil && cfg.SudoOnly {
+			return true
+		}
+	}
+	if chatAlt != "" && chatAlt != chat {
+		if cfg, err := store.GetGroupConfig(ctx, chatAlt); err == nil && cfg.SudoOnly {
+			return true
+		}
+	}
+	return false
 }
 
 func isGroupAdminUser(ctx context.Context, msg Message) bool {

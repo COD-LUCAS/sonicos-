@@ -593,3 +593,98 @@ func TestProcessorDynamicAndPrefixlessMode(t *testing.T) {
 		t.Fatalf("expected no unknown-command reply and 1 watcher call, got replies=%d watchers=%d", len(replies), watcherCalls)
 	}
 }
+
+func TestProcessorPerGroupSudoOnlyMode(t *testing.T) {
+	t.Cleanup(owner.ResetForTest)
+	owner.Set([]string{"15550001111"})
+	owner.SetEnvSudo([]string{"15550002222"})
+	owner.SetMode(owner.ModePublic)
+
+	reg := NewRegistry()
+	pingCalls := 0
+	watcherCalls := 0
+	pollCalls := 0
+	_ = reg.Register(Command{
+		Name: "ping",
+		Handler: func(ctx context.Context, _ Message, _ []string, reply ReplyFunc) error {
+			pingCalls++
+			return reply(ctx, Reply{Text: "pong"})
+		},
+	})
+	reg.Watch(func(context.Context, Message, ReplyFunc) error {
+		watcherCalls++
+		return nil
+	})
+	reg.RegisterPollHandler(func(context.Context, Message, ReplyFunc) error {
+		pollCalls++
+		return nil
+	})
+
+	store := &stubModStore{
+		configs: map[string]GroupConfig{
+			"1203630001@g.us": {BotEnabled: true, ModerationEnabled: true, SudoOnly: true},
+			"1203630002@g.us": {BotEnabled: true, ModerationEnabled: true, SudoOnly: false},
+		},
+	}
+	grpSvc := &stubGroupSvc{
+		info: GroupInfo{
+			JID: "1203630001@g.us",
+			Participants: []GroupParticipant{
+				{JID: "15557777777@s.whatsapp.net", IsAdmin: true},
+				{JID: "15559999999@s.whatsapp.net", IsAdmin: false},
+			},
+		},
+	}
+
+	proc := newTestProcessor(t, reg)
+	var mu sync.Mutex
+	var texts []string
+	collect := func(_ context.Context, r Reply) error {
+		if r.Text != "" {
+			mu.Lock()
+			texts = append(texts, r.Text)
+			mu.Unlock()
+		}
+		return nil
+	}
+
+	// Private group: non-sudo stranger & non-sudo group admin must be silently ignored on commands, unknown commands, watchers, and poll votes.
+	for _, msg := range []Message{
+		{ID: "sp1", Chat: "1203630001@g.us", Group: true, Sender: "15559999999@s.whatsapp.net", Text: "!ping", ModerationStore: store, GroupService: grpSvc},
+		{ID: "sp2", Chat: "1203630001@g.us", Group: true, Sender: "15557777777@s.whatsapp.net", Text: "!ping", ModerationStore: store, GroupService: grpSvc},
+		{ID: "sp3", Chat: "1203630001@g.us", Group: true, Sender: "15557777777@s.whatsapp.net", Text: "!unknown", ModerationStore: store, GroupService: grpSvc},
+		{ID: "sp4", Chat: "1203630001@g.us", Group: true, Sender: "15557777777@s.whatsapp.net", Text: "normal msg", ModerationStore: store, GroupService: grpSvc},
+		{ID: "sp5", Chat: "1203630001@g.us", Group: true, Sender: "15557777777@s.whatsapp.net", PollVote: &PollVote{PollMessageID: "p1"}, ModerationStore: store, GroupService: grpSvc},
+	} {
+		if err := proc.Handle(context.Background(), msg, collect); err != nil {
+			t.Fatalf("Handle(%s): %v", msg.ID, err)
+		}
+	}
+	if pingCalls != 0 || watcherCalls != 0 || pollCalls != 0 || len(texts) != 0 {
+		t.Fatalf("expected non-sudo member & group admin completely ignored in private group, got ping=%d watcher=%d poll=%d texts=%v", pingCalls, watcherCalls, pollCalls, texts)
+	}
+
+	// Private group: owner and sudo succeed.
+	for _, msg := range []Message{
+		{ID: "sp6", Chat: "1203630001@g.us", Group: true, Sender: "15550001111@s.whatsapp.net", Text: "!ping", ModerationStore: store, GroupService: grpSvc},
+		{ID: "sp7", Chat: "1203630001@g.us", Group: true, Sender: "15550002222@s.whatsapp.net", Text: "!ping", ModerationStore: store, GroupService: grpSvc},
+		{ID: "sp8", Chat: "1203630001@g.us", Group: true, Sender: "15550002222@s.whatsapp.net", PollVote: &PollVote{PollMessageID: "p1"}, ModerationStore: store, GroupService: grpSvc},
+	} {
+		if err := proc.Handle(context.Background(), msg, collect); err != nil {
+			t.Fatalf("Handle(%s): %v", msg.ID, err)
+		}
+	}
+	if pingCalls != 2 || pollCalls != 1 {
+		t.Fatalf("expected owner and sudo allowed in private group, got ping=%d poll=%d", pingCalls, pollCalls)
+	}
+
+	// Public group: regular member still succeeds.
+	if err := proc.Handle(context.Background(), Message{
+		ID: "sp9", Chat: "1203630002@g.us", Group: true, Sender: "15559999999@s.whatsapp.net", Text: "!ping", ModerationStore: store,
+	}, collect); err != nil {
+		t.Fatalf("Handle(sp9): %v", err)
+	}
+	if pingCalls != 3 {
+		t.Fatalf("expected stranger allowed in public group, got ping=%d", pingCalls)
+	}
+}

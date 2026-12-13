@@ -1041,6 +1041,9 @@ func (s *SQLStore) GetGroupConfig(ctx context.Context, groupJID string) (command
 	if v, ok := vals["admin_only_commands"]; ok {
 		cfg.AdminOnlyCommands = v == "1" || strings.EqualFold(v, "true")
 	}
+	if v, ok := vals["sudo_only"]; ok {
+		cfg.SudoOnly = v == "1" || strings.EqualFold(v, "true")
+	}
 	if raw := strings.TrimSpace(vals["disabled_commands"]); raw != "" {
 		var list []string
 		if err := json.Unmarshal([]byte(raw), &list); err == nil {
@@ -1400,13 +1403,25 @@ func (s *SQLStore) SetBotSetting(ctx context.Context, key, value string) error {
 }
 
 func (s *SQLStore) ListDisabledChats(ctx context.Context) ([]string, error) {
-	rows, err := s.db.QueryContext(ctx, `
+	return s.listShieldMatchingChats(ctx, `
 		SELECT group_jid FROM sonicos_group_shields
 		WHERE field = 'bot_enabled' AND (value = '0' OR LOWER(value) = 'false')
 		ORDER BY group_jid ASC
-	`)
+	`, "disabled")
+}
+
+func (s *SQLStore) ListPrivateChats(ctx context.Context) ([]string, error) {
+	return s.listShieldMatchingChats(ctx, `
+		SELECT group_jid FROM sonicos_group_shields
+		WHERE field = 'sudo_only' AND (value = '1' OR LOWER(value) = 'true')
+		ORDER BY group_jid ASC
+	`, "private")
+}
+
+func (s *SQLStore) listShieldMatchingChats(ctx context.Context, query, label string) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx, query)
 	if err != nil {
-		return nil, fmt.Errorf("list disabled chats: %w", err)
+		return nil, fmt.Errorf("list %s chats: %w", label, err)
 	}
 	defer rows.Close()
 
@@ -1414,14 +1429,14 @@ func (s *SQLStore) ListDisabledChats(ctx context.Context) ([]string, error) {
 	for rows.Next() {
 		var jid string
 		if err := rows.Scan(&jid); err != nil {
-			return nil, fmt.Errorf("scan disabled chat: %w", err)
+			return nil, fmt.Errorf("scan %s chat: %w", label, err)
 		}
 		if trimmed := strings.TrimSpace(jid); trimmed != "" {
 			chats = append(chats, trimmed)
 		}
 	}
 	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("iterate disabled chats: %w", err)
+		return nil, fmt.Errorf("iterate %s chats: %w", label, err)
 	}
 	return chats, nil
 }

@@ -871,6 +871,7 @@ views.groups=async root=>{
       <div class="toggle-row"><div><b>Welcome messages</b></div>${sw('g-wel',!!g.welcome_enabled)}</div>
       <div class="toggle-row"><div><b>Media moderation</b><small>Scan media in this group against enrolled references.</small></div>${sw('g-mod',!!g.moderation_enabled)}</div>
       <div class="toggle-row"><div><b>Admin-only commands</b><small>Only group admins can use the bot here.</small></div>${sw('g-adm',!!g.admin_only_commands)}</div>
+      <div class="toggle-row"><div><b>Owner &amp; Sudo only (Private)</b><small>Only bot owners and sudo users can use the bot in this group.</small></div>${sw('g-sudo',!!g.sudo_only)}</div>
       <div class="toggle-row"><div><b>Auto-Download Links</b><small>Automatically download Reels, TikTok, X & Shorts links in chat.</small></div>${sw('g-adl',!!g.auto_dl)}</div>
       <div class="toggle-row"><div><b>AI Chat Replies</b><small>Respond when mentioned or replied to in this group.</small></div>${sw('g-ai',!!g.ai_chat_enabled)}</div>
       <div class="toggle-row"><div><b>Anti-Link Shield</b><small>Block external URLs from non-admins.</small></div>${sw('g-al',!!g.anti_link)}</div>
@@ -885,7 +886,7 @@ views.groups=async root=>{
       $('#g-x',m).onclick=()=>m.close();
       $('#f-g',m).onsubmit=async ev=>{
         ev.preventDefault();
-        const body={bot_enabled:$('#g-bot',m).checked,welcome_enabled:$('#g-wel',m).checked,moderation_enabled:$('#g-mod',m).checked,admin_only_commands:$('#g-adm',m).checked,auto_dl:$('#g-adl',m).checked,ai_chat_enabled:$('#g-ai',m).checked,anti_link:$('#g-al',m).checked,anti_link_mode:$('#g-alm',m).value,anti_word:$('#g-aw',m).checked,anti_status:$('#g-as',m).checked,warn_limit:Number($('#g-wl',m).value||3),welcome_message:$('#g-msg',m).value.trim(),disabled_commands:$$('[data-dc]:checked',m).map(x=>x.dataset.dc)};
+        const body={bot_enabled:$('#g-bot',m).checked,welcome_enabled:$('#g-wel',m).checked,moderation_enabled:$('#g-mod',m).checked,admin_only_commands:$('#g-adm',m).checked,sudo_only:$('#g-sudo',m).checked,auto_dl:$('#g-adl',m).checked,ai_chat_enabled:$('#g-ai',m).checked,anti_link:$('#g-al',m).checked,anti_link_mode:$('#g-alm',m).value,anti_word:$('#g-aw',m).checked,anti_status:$('#g-as',m).checked,warn_limit:Number($('#g-wl',m).value||3),welcome_message:$('#g-msg',m).value.trim(),disabled_commands:$$('[data-dc]:checked',m).map(x=>x.dataset.dc)};
         if(await run($('button[type=submit]',m),()=>api(EP.group(id),{method:'PATCH',body}).then(()=>true),'Group settings saved')){ Object.assign(groups.find(x=>x.id===id)||{},body); paint(); m.close(); }
       };
     });

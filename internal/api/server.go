@@ -212,6 +212,7 @@ type groupResponse struct {
 	WelcomeEnabled    bool         `json:"welcome_enabled"`
 	ModerationEnabled bool         `json:"moderation_enabled"`
 	AdminOnlyCommands bool         `json:"admin_only_commands"`
+	SudoOnly          bool         `json:"sudo_only"`
 	WelcomeMessage    string       `json:"welcome_message"`
 	DisabledCommands  []string     `json:"disabled_commands"`
 	AntiLink          bool         `json:"anti_link"`
@@ -236,6 +237,7 @@ type groupPatchRequest struct {
 	WelcomeEnabled    *bool    `json:"welcome_enabled,omitempty"`
 	ModerationEnabled *bool    `json:"moderation_enabled,omitempty"`
 	AdminOnlyCommands *bool    `json:"admin_only_commands,omitempty"`
+	SudoOnly          *bool    `json:"sudo_only,omitempty"`
 	WelcomeMessage    *string  `json:"welcome_message,omitempty"`
 	DisabledCommands  []string `json:"disabled_commands,omitempty"`
 	AntiLink          *bool    `json:"anti_link,omitempty"`
@@ -1467,6 +1469,7 @@ func (s *Server) buildGroupResponse(ctx context.Context, g whatsapp.GroupInfo, u
 			resp.BotEnabled = cfg.BotEnabled
 			resp.ModerationEnabled = cfg.ModerationEnabled
 			resp.AdminOnlyCommands = cfg.AdminOnlyCommands
+			resp.SudoOnly = cfg.SudoOnly
 			if len(cfg.DisabledCommands) > 0 {
 				resp.DisabledCommands = append(resp.DisabledCommands, cfg.DisabledCommands...)
 			}
@@ -1596,6 +1599,12 @@ func (s *Server) handleGroup(w http.ResponseWriter, r *http.Request) {
 			if req.AdminOnlyCommands != nil {
 				if err := s.modStore.SetGroupConfigField(ctx, id, "admin_only_commands", boolFieldVal(*req.AdminOnlyCommands)); err != nil {
 					s.writeError(w, http.StatusInternalServerError, "failed to update admin-only command setting")
+					return
+				}
+			}
+			if req.SudoOnly != nil {
+				if err := s.modStore.SetGroupConfigField(ctx, id, "sudo_only", boolFieldVal(*req.SudoOnly)); err != nil {
+					s.writeError(w, http.StatusInternalServerError, "failed to update owner/sudo-only mode setting")
 					return
 				}
 			}

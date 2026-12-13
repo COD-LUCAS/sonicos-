@@ -313,3 +313,78 @@ func TestBotOffReplyTargetsCurrentGroupAndCanonicalPrefersPN(t *testing.T) {
 		t.Fatalf("expected PN JID from canonicalChatKey, got %q (lastReply=%q)", got, lastReply)
 	}
 }
+
+func TestBotPrivatePublicStatusAndList(t *testing.T) {
+	t.Cleanup(owner.ResetForTest)
+	store := openAccessTestStore(t)
+	ctx := context.Background()
+
+	var lastReply string
+	collect := func(_ context.Context, r command.Reply) error {
+		if r.Text != "" {
+			lastReply = r.Text
+		}
+		return nil
+	}
+
+	grpMsg := command.Message{
+		Chat:            "1203630099@g.us",
+		Group:           true,
+		Sender:          "15550001111@s.whatsapp.net",
+		ModerationStore: store,
+		GroupService: &stubGroupService{
+			joined: []command.GroupInfo{
+				{JID: "1203630099@g.us", Name: "VIP Room"},
+			},
+		},
+	}
+
+	if err := botToggleCmd(ctx, grpMsg, []string{"private"}, collect); err != nil {
+		t.Fatalf("botToggleCmd private: %v", err)
+	}
+	cfg, _ := store.GetGroupConfig(ctx, "1203630099@g.us")
+	if !cfg.SudoOnly {
+		t.Fatalf("expected SudoOnly=true after !bot private, got %+v", cfg)
+	}
+	if !strings.Contains(lastReply, "PRIVATE (Owner & Sudo only)") {
+		t.Fatalf("unexpected !bot private reply: %q", lastReply)
+	}
+
+	if err := botToggleCmd(ctx, grpMsg, []string{"status"}, collect); err != nil {
+		t.Fatalf("botToggleCmd status: %v", err)
+	}
+	if !strings.Contains(lastReply, "Owner & Sudo Only (Private)") {
+		t.Fatalf("expected status to show private access, got:\n%s", lastReply)
+	}
+
+	if err := botToggleCmd(ctx, grpMsg, []string{"list"}, collect); err != nil {
+		t.Fatalf("botToggleCmd list: %v", err)
+	}
+	if !strings.Contains(lastReply, "PRIVATE CHATS") || !strings.Contains(lastReply, "1203630099@g.us") {
+		t.Fatalf("expected private group in !bot list, got:\n%s", lastReply)
+	}
+
+	if err := botToggleCmd(ctx, grpMsg, []string{"public"}, collect); err != nil {
+		t.Fatalf("botToggleCmd public: %v", err)
+	}
+	cfg, _ = store.GetGroupConfig(ctx, "1203630099@g.us")
+	if cfg.SudoOnly {
+		t.Fatalf("expected SudoOnly=false after !bot public, got %+v", cfg)
+	}
+
+	// Remote group JID target
+	if err := botToggleCmd(ctx, grpMsg, []string{"private", "1203630088@g.us"}, collect); err != nil {
+		t.Fatalf("botToggleCmd remote private: %v", err)
+	}
+	remoteCfg, _ := store.GetGroupConfig(ctx, "1203630088@g.us")
+	if !remoteCfg.SudoOnly {
+		t.Fatalf("expected remote SudoOnly=true, got %+v", remoteCfg)
+	}
+	if err := botToggleCmd(ctx, grpMsg, []string{"public", "1203630088@g.us"}, collect); err != nil {
+		t.Fatalf("botToggleCmd remote public: %v", err)
+	}
+	remoteCfg, _ = store.GetGroupConfig(ctx, "1203630088@g.us")
+	if remoteCfg.SudoOnly {
+		t.Fatalf("expected remote SudoOnly=false after public, got %+v", remoteCfg)
+	}
+}
