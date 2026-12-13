@@ -12,6 +12,7 @@ import (
 	command "github.com/SafwanGanz/Sonicos/internal/commands"
 	"github.com/SafwanGanz/Sonicos/internal/config"
 	"github.com/SafwanGanz/Sonicos/internal/functions/welcomecard"
+	"github.com/SafwanGanz/Sonicos/internal/owner"
 )
 
 func init() {
@@ -37,6 +38,7 @@ var menuSections = []menuSection{
 	{id: "group", title: "Group", aliases: []string{"members", "community"}},
 	{id: "admin", title: "Admin & Settings", aliases: []string{"admins", "settings", "manage"}},
 	{id: "moderation", title: "Moderation & Shields", aliases: []string{"mod", "shields", "security"}},
+	{id: "control", title: "Access & Control", aliases: []string{"owner", "sudo", "access", "private", "mode"}},
 }
 
 var moderationCommands = map[string]bool{
@@ -47,6 +49,9 @@ var moderationCommands = map[string]bool{
 	"resetwarns":       true,
 	"antiloud":         true,
 	"antilink":         true,
+	"antiword":         true,
+	"antistatus":       true,
+	"warnlimit":        true,
 	"antispam":         true,
 	"antistickerflood": true,
 	"antiraid":         true,
@@ -64,16 +69,22 @@ var shortDesc = map[string]string{
 	"toimg":            "Sticker to PNG image",
 	"tomp4":            "Animated sticker to MP4",
 	"toaudio":          "Extract MP3/audio from media",
+	"tape":             "Play song or replied audio in Tape Deck",
 	"ptv":              "Video to circular video note",
 	"sreact":           "Sticker reaction bindings",
-	"tts":              "Text to voice note",
+	"fx":               "Audio/visual FX, mix & image-to-PDF",
+	"tts":              "Emotional multi-provider voice notes",
+	"ask":              "AI chat, vision & voice replies",
+	"vv":               "Reveal quoted view-once media",
 	"stream":           "Play audio or TTS in voice call",
 	"end":              "Leave active voice call",
 	"groupinfo":        "Group dossier banner & info",
 	"admins":           "List & mention group admins",
 	"q":                "Message to editorial quote card",
 	"top":              "Activity leaderboard card",
-	"remind":           "Schedule timed or recurring reminder",
+	"inactive":         "List or kick inactive members",
+	"toggle":           "Enable/disable commands per group",
+	"remind":           "Schedule duration, clock & media reminders",
 	"reminders":        "List active reminders",
 	"add":              "Add members by phone number",
 	"addmode":          "Set who can add members",
@@ -106,16 +117,30 @@ var shortDesc = map[string]string{
 	"warnings":         "Check user warning count",
 	"resetwarns":       "Clear user warning count",
 	"antiloud":         "Guard against earrape audio",
-	"antilink":         "Block external links",
+	"antilink":         "Block links (warn/delete/kick + lists)",
+	"antiword":         "Block custom bad words & preset",
+	"antistatus":       "Block group status posts/mentions",
+	"warnlimit":        "Set warnings before auto-kick",
 	"antispam":         "Stop rapid message spam",
 	"antistickerflood": "Stop sticker floods",
 	"antiraid":         "Auto-lock against join raids",
 	"shields":          "Show active group shields",
-	"dl":               "Universal media downloader",
+	"dl":               "Download URLs or search via Poll",
+	"play":             "Quick search & download MP3 audio",
+	"autodl":           "Opt-in auto-download for chat links",
 	"ig":               "Instagram posts, reels & carousels",
 	"story":            "Instagram stories by user/link",
 	"mp4":              "Download video from URL",
 	"mp3":              "Download audio from URL",
+	"mode":             "View or switch public/private mode",
+	"private":          "Switch bot to private mode",
+	"public":           "Switch bot to public mode",
+	"sudo":             "Manage sudo numbers",
+	"bot":              "Enable or disable bot per chat/DM",
+	"getjid":           "List all joined groups & JIDs",
+	"antidelete":       "Recover deleted messages & media",
+	"autovv":           "Auto-capture incoming view-once media",
+	"autostatus":       "Auto-view & react to statuses",
 }
 
 func sectionFor(cmd command.Command) string {
@@ -129,6 +154,8 @@ func sectionFor(cmd command.Command) string {
 		return "group"
 	case "Media":
 		return "download"
+	case "Control":
+		return "control"
 	case "Group (Admins)":
 		if moderationCommands[cmd.Name] {
 			return "moderation"
@@ -173,6 +200,9 @@ func menuDescription(cmd command.Command) string {
 func groupRegisteredCommands(commands []command.Command) map[string][]command.Command {
 	grouped := make(map[string][]command.Command, len(menuSections))
 	for _, cmd := range commands {
+		if cmd.Hidden {
+			continue
+		}
 		id := sectionFor(cmd)
 		grouped[id] = append(grouped[id], cmd)
 	}
@@ -182,6 +212,16 @@ func groupRegisteredCommands(commands []command.Command) map[string][]command.Co
 		})
 	}
 	return grouped
+}
+
+func visibleCommands(commands []command.Command) []command.Command {
+	out := make([]command.Command, 0, len(commands))
+	for _, cmd := range commands {
+		if !cmd.Hidden {
+			out = append(out, cmd)
+		}
+	}
+	return out
 }
 
 func helpSessionStats(ctx context.Context, msg command.Message) (requester, hostLabel string, ramMB float64, uptimeStr string) {
@@ -230,7 +270,7 @@ func help(ctx context.Context, msg command.Message, args []string, reply command
 		return err
 	}
 	prefix := botPrefix()
-	commands := registry.Commands()
+	commands := visibleCommands(registry.Commands())
 	grouped := groupRegisteredCommands(commands)
 
 	if len(args) > 0 {
@@ -239,7 +279,7 @@ func help(ctx context.Context, msg command.Message, args []string, reply command
 			return reply(ctx, command.Reply{Text: buildCategoryHelpText(prefix, sec, grouped[sec.id])})
 		}
 		cmdKey := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(args[0])), strings.ToLower(prefix))
-		if cmd, ok := registry.Lookup(cmdKey); ok {
+		if cmd, ok := registry.Lookup(cmdKey); ok && !cmd.Hidden {
 			return reply(ctx, command.Reply{Text: buildCommandDetailText(prefix, cmd)})
 		}
 		return reply(ctx, command.Reply{
@@ -254,7 +294,7 @@ func help(ctx context.Context, msg command.Message, args []string, reply command
 	out.WriteString(helpMenuRule + "\n\n")
 	out.WriteString("── *Session Info* ──\n")
 	fmt.Fprintf(&out, "> *User:* %s  ·  *Host:* %s\n", requester, hostLabel)
-	fmt.Fprintf(&out, "> *RAM:* %.0f MB  ·  *Uptime:* %s  ·  *Commands:* %d\n", ramMB, uptimeStr, len(commands))
+	fmt.Fprintf(&out, "> *RAM:* %.0f MB  ·  *Uptime:* %s  ·  *Mode:* %s  ·  *Commands:* %d\n", ramMB, uptimeStr, strings.ToUpper(owner.Mode()), len(commands))
 
 	var catNames []string
 	for _, sec := range menuSections {
@@ -269,7 +309,11 @@ func help(ctx context.Context, msg command.Message, args []string, reply command
 		}
 	}
 
-	fmt.Fprintf(&out, "\n`■ SONICOS · %d COMMANDS · PREFIX %s`  ·  _Tip: `%shelp <category|cmd>` for aliases_", len(commands), prefix, prefix)
+	prefixLabel := prefix
+	if prefixLabel == "" {
+		prefixLabel = "NONE"
+	}
+	fmt.Fprintf(&out, "\n`■ SONICOS · %d COMMANDS · PREFIX %s`  ·  _Tip: `%shelp <category|cmd>` for aliases_", len(commands), prefixLabel, prefix)
 	caption := out.String()
 
 	themeMode := "dark"

@@ -20,7 +20,10 @@ import (
 
 	"github.com/SafwanGanz/Sonicos/cmd/static"
 	"github.com/SafwanGanz/Sonicos/internal/commands"
+	"github.com/SafwanGanz/Sonicos/internal/functions/ai"
+	"github.com/SafwanGanz/Sonicos/internal/functions/privacy"
 	"github.com/SafwanGanz/Sonicos/internal/observability/audit"
+	"github.com/SafwanGanz/Sonicos/internal/owner"
 	"github.com/SafwanGanz/Sonicos/internal/whatsapp"
 	"github.com/polymorfa/hypermeow/types"
 	"rsc.io/qr"
@@ -101,6 +104,7 @@ type statusResponse struct {
 	ModerationEvents int           `json:"moderation_events"`
 	TotalWarnings    int           `json:"total_warnings"`
 	Maintenance      bool          `json:"maintenance"`
+	BotMode          string        `json:"bot_mode"`
 	Version          string        `json:"version"`
 	Health           []healthCheck `json:"health"`
 }
@@ -138,22 +142,62 @@ type pairResponse struct {
 }
 
 type settingsRequest struct {
-	BotName     string `json:"bot_name"`
-	Description string `json:"description"`
-	Language    string `json:"language"`
-	Timezone    string `json:"timezone"`
-	AutoStart   bool   `json:"auto_start"`
-	Maintenance bool   `json:"maintenance"`
+	BotName          string    `json:"bot_name"`
+	Description      string    `json:"description"`
+	Language         string    `json:"language"`
+	Timezone         string    `json:"timezone"`
+	AutoStart        bool      `json:"auto_start"`
+	Maintenance      bool      `json:"maintenance"`
+	BotMode          string    `json:"bot_mode"`
+	SudoNumbers      *[]string `json:"sudo_numbers,omitempty"`
+	TTSProvider      *string   `json:"tts_provider,omitempty"`
+	TTSVoice         *string   `json:"tts_voice,omitempty"`
+	AIProvider       *string   `json:"ai_provider,omitempty"`
+	AIModel          *string   `json:"ai_model,omitempty"`
+	GeminiAPIKey     *string   `json:"gemini_api_key,omitempty"`
+	GroqAPIKey       *string   `json:"groq_api_key,omitempty"`
+	ElevenLabsAPIKey *string   `json:"elevenlabs_api_key,omitempty"`
+	AntiDeleteTarget *string   `json:"antidelete_target,omitempty"`
+	AutoVVTarget     *string   `json:"autovv_target,omitempty"`
+	AutoStatusView   *bool     `json:"autostatus_view,omitempty"`
+	AutoStatusLike   *bool     `json:"autostatus_like,omitempty"`
+	AutoStatusEmojis *string   `json:"autostatus_emojis,omitempty"`
 }
 
 type settingsResponse struct {
-	BotName     string `json:"bot_name"`
-	Prefix      string `json:"prefix"`
-	Description string `json:"description"`
-	Language    string `json:"language"`
-	Timezone    string `json:"timezone"`
-	AutoStart   bool   `json:"auto_start"`
-	Maintenance bool   `json:"maintenance"`
+	BotName              string   `json:"bot_name"`
+	Prefix               string   `json:"prefix"`
+	Description          string   `json:"description"`
+	Language             string   `json:"language"`
+	Timezone             string   `json:"timezone"`
+	AutoStart            bool     `json:"auto_start"`
+	Maintenance          bool     `json:"maintenance"`
+	BotMode              string   `json:"bot_mode"`
+	SudoNumbers          []string `json:"sudo_numbers"`
+	EnvSudoNumbers       []string `json:"env_sudo_numbers"`
+	OwnerNumbers         []string `json:"owner_numbers"`
+	TTSProvider          string   `json:"tts_provider"`
+	TTSVoice             string   `json:"tts_voice"`
+	AIProvider           string   `json:"ai_provider"`
+	AIModel              string   `json:"ai_model"`
+	GeminiConfigured     bool     `json:"gemini_configured"`
+	GroqConfigured       bool     `json:"groq_configured"`
+	ElevenLabsConfigured bool     `json:"elevenlabs_configured"`
+	AntiDeleteTarget     string   `json:"antidelete_target"`
+	AutoVVTarget         string   `json:"autovv_target"`
+	AutoStatusView       bool     `json:"autostatus_view"`
+	AutoStatusLike       bool     `json:"autostatus_like"`
+	AutoStatusEmojis     []string `json:"autostatus_emojis"`
+}
+
+type disabledChatItem struct {
+	JID  string `json:"jid"`
+	Type string `json:"type"`
+	Name string `json:"name"`
+}
+
+type disabledChatRequest struct {
+	Chat string `json:"chat"`
 }
 
 type prefixRequest struct {
@@ -170,6 +214,15 @@ type groupResponse struct {
 	AdminOnlyCommands bool         `json:"admin_only_commands"`
 	WelcomeMessage    string       `json:"welcome_message"`
 	DisabledCommands  []string     `json:"disabled_commands"`
+	AntiLink          bool         `json:"anti_link"`
+	AntiLinkMode      string       `json:"anti_link_mode"`
+	AntiWord          bool         `json:"anti_word"`
+	AntiWordMode      string       `json:"anti_word_mode"`
+	AntiStatus        bool         `json:"anti_status"`
+	AntiStatusMode    string       `json:"anti_status_mode"`
+	WarnLimit         int          `json:"warn_limit"`
+	AutoDL            bool         `json:"auto_dl"`
+	AIChatEnabled     bool         `json:"ai_chat_enabled"`
 	Admins            []groupAdmin `json:"admins"`
 }
 
@@ -185,6 +238,15 @@ type groupPatchRequest struct {
 	AdminOnlyCommands *bool    `json:"admin_only_commands,omitempty"`
 	WelcomeMessage    *string  `json:"welcome_message,omitempty"`
 	DisabledCommands  []string `json:"disabled_commands,omitempty"`
+	AntiLink          *bool    `json:"anti_link,omitempty"`
+	AntiLinkMode      *string  `json:"anti_link_mode,omitempty"`
+	AntiWord          *bool    `json:"anti_word,omitempty"`
+	AntiWordMode      *string  `json:"anti_word_mode,omitempty"`
+	AntiStatus        *bool    `json:"anti_status,omitempty"`
+	AntiStatusMode    *string  `json:"anti_status_mode,omitempty"`
+	WarnLimit         *int     `json:"warn_limit,omitempty"`
+	AutoDL            *bool    `json:"auto_dl,omitempty"`
+	AIChatEnabled     *bool    `json:"ai_chat_enabled,omitempty"`
 }
 
 type moderationSettings struct {
@@ -807,6 +869,7 @@ func (s *Server) buildStatus() statusResponse {
 		ModerationEvents: int(s.getStat("moderation", 0)),
 		TotalWarnings:    int(s.getStat("warnings", 0)),
 		Maintenance:      s.getBool("maintenance", false),
+		BotMode:          owner.Mode(),
 		Version:          s.version,
 		Health: []healthCheck{
 			{Name: "WhatsApp socket", Status: healthStatus(connected), Detail: healthDetail(connected)},
@@ -992,17 +1055,43 @@ func (s *Server) handleUnlink(w http.ResponseWriter, r *http.Request) {
 	s.json(w, http.StatusOK, map[string]string{"ok": "true"})
 }
 
+func nonNilStrings(in []string) []string {
+	if in == nil {
+		return []string{}
+	}
+	return in
+}
+
 func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
 	switch r.Method {
 	case http.MethodGet:
+		aiSt := ai.Default().Status()
+		privCfg := privacy.Default().Config()
 		resp := settingsResponse{
-			BotName:     s.getStr("bot_name", "Sonicos"),
-			Prefix:      s.getStr("prefix", "!"),
-			Description: s.getStr("description", ""),
-			Language:    s.getStr("language", "en"),
-			Timezone:    s.getStr("timezone", "UTC"),
-			AutoStart:   s.getBool("auto_start", true),
-			Maintenance: s.getBool("maintenance", false),
+			BotName:              s.getStr("bot_name", "Sonicos"),
+			Prefix:               command.CurrentPrefix(),
+			Description:          s.getStr("description", ""),
+			Language:             s.getStr("language", "en"),
+			Timezone:             s.getStr("timezone", "UTC"),
+			AutoStart:            s.getBool("auto_start", true),
+			Maintenance:          s.getBool("maintenance", false),
+			BotMode:              owner.Mode(),
+			SudoNumbers:          nonNilStrings(owner.DynamicSudoList()),
+			EnvSudoNumbers:       nonNilStrings(owner.EnvSudoList()),
+			OwnerNumbers:         nonNilStrings(owner.List()),
+			TTSProvider:          aiSt.TTSProvider,
+			TTSVoice:             aiSt.TTSVoice,
+			AIProvider:           aiSt.AIProvider,
+			AIModel:              aiSt.AIModel,
+			GeminiConfigured:     aiSt.GeminiConfigured,
+			GroqConfigured:       aiSt.GroqConfigured,
+			ElevenLabsConfigured: aiSt.ElevenLabsConfigured,
+			AntiDeleteTarget:     privCfg.AntiDeleteTarget,
+			AutoVVTarget:         privCfg.AutoVVTarget,
+			AutoStatusView:       privCfg.AutoStatusView,
+			AutoStatusLike:       privCfg.AutoStatusLike,
+			AutoStatusEmojis:     nonNilStrings(privCfg.AutoStatusEmojis),
 		}
 		s.json(w, http.StatusOK, resp)
 	case http.MethodPut:
@@ -1011,6 +1100,124 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 			s.writeError(w, http.StatusBadRequest, "invalid JSON")
 			return
 		}
+		if strings.TrimSpace(req.BotMode) != "" {
+			mode, ok := owner.NormalizeMode(req.BotMode)
+			if !ok {
+				s.writeError(w, http.StatusBadRequest, "bot_mode must be public or private")
+				return
+			}
+			if s.modStore != nil {
+				if err := s.modStore.SetBotSetting(ctx, "bot_mode", mode); err != nil {
+					s.writeError(w, http.StatusInternalServerError, "failed to save bot mode")
+					return
+				}
+			}
+			owner.SetMode(mode)
+		}
+		if req.SudoNumbers != nil {
+			seen := make(map[string]struct{}, len(*req.SudoNumbers))
+			clean := make([]string, 0, len(*req.SudoNumbers))
+			for _, raw := range *req.SudoNumbers {
+				norm := owner.Normalize(raw)
+				if norm == "" {
+					continue
+				}
+				if _, dup := seen[norm]; dup {
+					continue
+				}
+				seen[norm] = struct{}{}
+				clean = append(clean, norm)
+			}
+			if s.modStore != nil {
+				encoded, err := json.Marshal(clean)
+				if err != nil {
+					s.writeError(w, http.StatusInternalServerError, "failed to encode sudo numbers")
+					return
+				}
+				if err := s.modStore.SetBotSetting(ctx, "sudo_numbers", string(encoded)); err != nil {
+					s.writeError(w, http.StatusInternalServerError, "failed to save sudo numbers")
+					return
+				}
+			}
+			owner.SetDynamicSudo(clean)
+		}
+
+		aiMgr := ai.Default()
+		if req.TTSProvider != nil && strings.TrimSpace(*req.TTSProvider) != "" {
+			if _, err := aiMgr.SetTTSProvider(ctx, s.modStore, *req.TTSProvider); err != nil {
+				s.writeError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+		}
+		if req.TTSVoice != nil {
+			if err := aiMgr.SetTTSVoice(ctx, s.modStore, *req.TTSVoice); err != nil {
+				s.writeError(w, http.StatusInternalServerError, "failed to save default TTS voice")
+				return
+			}
+		}
+		if req.AIProvider != nil && strings.TrimSpace(*req.AIProvider) != "" {
+			if _, err := aiMgr.SetAIProvider(ctx, s.modStore, *req.AIProvider); err != nil {
+				s.writeError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+		}
+		if req.AIModel != nil {
+			if err := aiMgr.SetAIModel(ctx, s.modStore, *req.AIModel); err != nil {
+				s.writeError(w, http.StatusInternalServerError, "failed to save default AI model")
+				return
+			}
+		}
+		if req.GeminiAPIKey != nil && strings.TrimSpace(*req.GeminiAPIKey) != "" {
+			if err := aiMgr.SetAPIKey(ctx, s.modStore, ai.ProviderGemini, *req.GeminiAPIKey); err != nil {
+				s.writeError(w, http.StatusInternalServerError, "failed to save Gemini API key")
+				return
+			}
+		}
+		if req.GroqAPIKey != nil && strings.TrimSpace(*req.GroqAPIKey) != "" {
+			if err := aiMgr.SetAPIKey(ctx, s.modStore, ai.ProviderGroq, *req.GroqAPIKey); err != nil {
+				s.writeError(w, http.StatusInternalServerError, "failed to save Groq API key")
+				return
+			}
+		}
+		if req.ElevenLabsAPIKey != nil && strings.TrimSpace(*req.ElevenLabsAPIKey) != "" {
+			if err := aiMgr.SetAPIKey(ctx, s.modStore, ai.ProviderElevenLabs, *req.ElevenLabsAPIKey); err != nil {
+				s.writeError(w, http.StatusInternalServerError, "failed to save ElevenLabs API key")
+				return
+			}
+		}
+
+		privMgr := privacy.Default()
+		if req.AntiDeleteTarget != nil {
+			if _, err := privMgr.SetAntiDeleteTarget(ctx, s.modStore, *req.AntiDeleteTarget); err != nil {
+				s.writeError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+		}
+		if req.AutoVVTarget != nil {
+			if _, err := privMgr.SetAutoVVTarget(ctx, s.modStore, *req.AutoVVTarget); err != nil {
+				s.writeError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+		}
+		if req.AutoStatusView != nil {
+			if err := privMgr.SetAutoStatusView(ctx, s.modStore, *req.AutoStatusView); err != nil {
+				s.writeError(w, http.StatusInternalServerError, "failed to save autostatus view")
+				return
+			}
+		}
+		if req.AutoStatusLike != nil {
+			if err := privMgr.SetAutoStatusLike(ctx, s.modStore, *req.AutoStatusLike); err != nil {
+				s.writeError(w, http.StatusInternalServerError, "failed to save autostatus like")
+				return
+			}
+		}
+		if req.AutoStatusEmojis != nil && strings.TrimSpace(*req.AutoStatusEmojis) != "" {
+			if _, err := privMgr.SetAutoStatusEmojis(ctx, s.modStore, privacy.ParseEmojiList(*req.AutoStatusEmojis)); err != nil {
+				s.writeError(w, http.StatusInternalServerError, "failed to save autostatus emojis")
+				return
+			}
+		}
+
 		s.mu.Lock()
 		if req.BotName != "" {
 			s.settings["bot_name"] = req.BotName
@@ -1028,12 +1235,125 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		s.settings["maintenance"] = req.Maintenance
 		s.mu.Unlock()
 		s.broadcast("config", map[string]string{"action": "settings_updated"})
-		s.audit.Record("administrative", "info", "admin", "bot-settings", "settings_updated", "success", audit.ClientIP(r), "dashboard settings updated", map[string]any{"maintenance": req.Maintenance})
+		s.broadcast("status", s.buildStatus())
+		s.audit.Record("administrative", "info", "admin", "bot-settings", "settings_updated", "success", audit.ClientIP(r), "dashboard settings updated", map[string]any{"maintenance": req.Maintenance, "bot_mode": owner.Mode()})
 		s.broadcast("activity", map[string]string{"type": "administrative"})
 		s.json(w, http.StatusOK, map[string]string{"ok": "true"})
 	default:
 		s.writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 	}
+}
+
+func normalizeDisabledChatJID(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	if strings.Contains(raw, "@") {
+		if idx := strings.Index(raw, ":"); idx >= 0 {
+			if at := strings.Index(raw, "@"); at > idx {
+				raw = raw[:idx] + raw[at:]
+			}
+		}
+		return strings.ToLower(raw)
+	}
+	norm := owner.Normalize(raw)
+	if norm == "" {
+		return ""
+	}
+	return norm + "@s.whatsapp.net"
+}
+
+func (s *Server) handleDisabledChats(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	switch r.Method {
+	case http.MethodGet:
+		if s.modStore == nil {
+			s.json(w, http.StatusOK, map[string]any{"items": []disabledChatItem{}})
+			return
+		}
+		jids, err := s.modStore.ListDisabledChats(ctx)
+		if err != nil {
+			s.writeError(w, http.StatusInternalServerError, "failed to load disabled chats")
+			return
+		}
+		items := make([]disabledChatItem, 0, len(jids))
+		for _, jid := range jids {
+			chatType := "dm"
+			name := "+" + owner.Normalize(jid)
+			if strings.HasSuffix(strings.ToLower(jid), "@g.us") {
+				chatType = "group"
+				name = jid
+				if s.bot != nil {
+					if g := s.bot.GetGroup(jid); g != nil && strings.TrimSpace(g.Name) != "" {
+						name = g.Name
+					}
+				}
+			}
+			items = append(items, disabledChatItem{
+				JID:  jid,
+				Type: chatType,
+				Name: name,
+			})
+		}
+		s.json(w, http.StatusOK, map[string]any{"items": items})
+
+	case http.MethodPost:
+		if s.modStore == nil {
+			s.writeError(w, http.StatusServiceUnavailable, "moderation store unavailable")
+			return
+		}
+		var req disabledChatRequest
+		if err := s.readJSON(w, r, &req); err != nil {
+			s.writeError(w, http.StatusBadRequest, "invalid JSON")
+			return
+		}
+		jid := normalizeDisabledChatJID(req.Chat)
+		if jid == "" {
+			s.writeError(w, http.StatusBadRequest, "chat phone number or JID is required")
+			return
+		}
+		if err := s.modStore.SetGroupConfigField(ctx, jid, "bot_enabled", "0"); err != nil {
+			s.writeError(w, http.StatusInternalServerError, "failed to disable chat")
+			return
+		}
+		s.audit.Record("administrative", "info", "admin", "chat:"+jid, "chat_disabled", "success", audit.ClientIP(r), "bot disabled for chat "+jid, nil)
+		s.json(w, http.StatusOK, map[string]any{"ok": true, "jid": jid})
+
+	default:
+		s.writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+	}
+}
+
+func (s *Server) handleDisabledChatItem(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodDelete {
+		s.writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	if s.modStore == nil {
+		s.writeError(w, http.StatusServiceUnavailable, "moderation store unavailable")
+		return
+	}
+	rawID := strings.TrimPrefix(r.URL.Path, "/chats/disabled/")
+	if rawID == "" || rawID == "/" {
+		s.writeError(w, http.StatusBadRequest, "chat id required")
+		return
+	}
+	jid, err := url.PathUnescape(rawID)
+	if err != nil {
+		jid = rawID
+	}
+	jid = normalizeDisabledChatJID(jid)
+	if jid == "" {
+		s.writeError(w, http.StatusBadRequest, "invalid chat id")
+		return
+	}
+	if err := s.modStore.SetGroupConfigField(r.Context(), jid, "bot_enabled", "1"); err != nil {
+		s.writeError(w, http.StatusInternalServerError, "failed to re-enable chat")
+		return
+	}
+	s.audit.Record("administrative", "info", "admin", "chat:"+jid, "chat_enabled", "success", audit.ClientIP(r), "bot re-enabled for chat "+jid, nil)
+	s.json(w, http.StatusOK, map[string]any{"ok": true, "jid": jid})
 }
 
 func (s *Server) handleChangePrefix(w http.ResponseWriter, r *http.Request) {
@@ -1046,16 +1366,34 @@ func (s *Server) handleChangePrefix(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusBadRequest, "invalid JSON")
 		return
 	}
-	if req.Prefix == "" || len(req.Prefix) > 3 || strings.Contains(req.Prefix, " ") {
-		s.writeError(w, http.StatusBadRequest, "prefix must be 1-3 characters with no spaces")
-		return
+	var next string
+	if strings.TrimSpace(req.Prefix) == "" {
+		next = ""
+	} else {
+		var ok bool
+		next, ok = command.NormalizePrefixInput(req.Prefix)
+		if !ok {
+			s.writeError(w, http.StatusBadRequest, "prefix must be 1-3 non-space characters or empty/off")
+			return
+		}
 	}
+	if s.modStore != nil {
+		if err := s.modStore.SetBotSetting(r.Context(), "bot_prefix", next); err != nil {
+			s.writeError(w, http.StatusInternalServerError, "failed to save prefix")
+			return
+		}
+	}
+	command.SetCurrentPrefix(next)
 	s.mu.Lock()
-	s.settings["prefix"] = req.Prefix
+	s.settings["prefix"] = next
 	s.mu.Unlock()
-	s.broadcast("config", map[string]string{"action": "prefix_changed", "prefix": req.Prefix})
-	s.audit.Record("administrative", "info", "admin", "bot-settings", "prefix_changed", "success", audit.ClientIP(r), "bot prefix changed to "+req.Prefix, map[string]any{"prefix": req.Prefix})
-	s.json(w, http.StatusOK, map[string]string{"ok": "true"})
+	s.broadcast("config", map[string]string{"action": "prefix_changed", "prefix": next})
+	label := next
+	if label == "" {
+		label = "none"
+	}
+	s.audit.Record("administrative", "info", "admin", "bot-settings", "prefix_changed", "success", audit.ClientIP(r), "bot prefix changed to "+label, map[string]any{"prefix": next})
+	s.json(w, http.StatusOK, map[string]string{"ok": "true", "prefix": next})
 }
 
 func (s *Server) handleCommands(w http.ResponseWriter, r *http.Request) {
@@ -1070,6 +1408,9 @@ func (s *Server) handleCommands(w http.ResponseWriter, r *http.Request) {
 	cmds := s.registry.Commands()
 	out := make([]commandItem, 0, len(cmds))
 	for _, c := range cmds {
+		if c.Hidden {
+			continue
+		}
 		out = append(out, commandItem{
 			Name:        c.Name,
 			Aliases:     c.Aliases,
@@ -1130,6 +1471,29 @@ func (s *Server) buildGroupResponse(ctx context.Context, g whatsapp.GroupInfo, u
 				resp.DisabledCommands = append(resp.DisabledCommands, cfg.DisabledCommands...)
 			}
 		}
+		if sh, err := s.modStore.GetShields(ctx, g.JID); err == nil {
+			resp.AntiLink = sh.AntiLink
+			resp.AntiLinkMode = sh.AntiLinkMode
+			resp.AntiWord = sh.AntiWord
+			resp.AntiWordMode = sh.AntiWordMode
+			resp.AntiStatus = sh.AntiStatus
+			resp.AntiStatusMode = sh.AntiStatusMode
+			resp.WarnLimit = sh.WarnLimit
+			resp.AutoDL = sh.AutoDL
+			resp.AIChatEnabled = sh.AIChatEnabled
+		}
+	}
+	if resp.AntiLinkMode == "" {
+		resp.AntiLinkMode = "warn"
+	}
+	if resp.AntiWordMode == "" {
+		resp.AntiWordMode = "warn"
+	}
+	if resp.AntiStatusMode == "" {
+		resp.AntiStatusMode = "delete"
+	}
+	if resp.WarnLimit <= 0 {
+		resp.WarnLimit = 3
 	}
 	for _, p := range g.Participants {
 		if !p.IsAdmin {
@@ -1270,6 +1634,42 @@ func (s *Server) handleGroup(w http.ResponseWriter, r *http.Request) {
 					s.writeError(w, http.StatusInternalServerError, "failed to update welcome message")
 					return
 				}
+			}
+			if req.AntiLink != nil {
+				_ = s.modStore.SetShield(ctx, id, "anti_link", boolFieldVal(*req.AntiLink))
+			}
+			if req.AntiLinkMode != nil {
+				m := strings.ToLower(strings.TrimSpace(*req.AntiLinkMode))
+				if m == "warn" || m == "delete" || m == "kick" {
+					_ = s.modStore.SetShield(ctx, id, "anti_link_mode", m)
+				}
+			}
+			if req.AntiWord != nil {
+				_ = s.modStore.SetShield(ctx, id, "anti_word", boolFieldVal(*req.AntiWord))
+			}
+			if req.AntiWordMode != nil {
+				m := strings.ToLower(strings.TrimSpace(*req.AntiWordMode))
+				if m == "warn" || m == "delete" || m == "kick" {
+					_ = s.modStore.SetShield(ctx, id, "anti_word_mode", m)
+				}
+			}
+			if req.AntiStatus != nil {
+				_ = s.modStore.SetShield(ctx, id, "anti_status", boolFieldVal(*req.AntiStatus))
+			}
+			if req.AntiStatusMode != nil {
+				m := strings.ToLower(strings.TrimSpace(*req.AntiStatusMode))
+				if m == "delete" || m == "warn" || m == "kick" {
+					_ = s.modStore.SetShield(ctx, id, "anti_status_mode", m)
+				}
+			}
+			if req.WarnLimit != nil && *req.WarnLimit >= 1 && *req.WarnLimit <= 20 {
+				_ = s.modStore.SetShield(ctx, id, "warn_limit", strconv.Itoa(*req.WarnLimit))
+			}
+			if req.AutoDL != nil {
+				_ = s.modStore.SetShield(ctx, id, "auto_dl", boolFieldVal(*req.AutoDL))
+			}
+			if req.AIChatEnabled != nil {
+				_ = s.modStore.SetShield(ctx, id, "ai_chat_enabled", boolFieldVal(*req.AIChatEnabled))
 			}
 		}
 		s.broadcast("group", map[string]string{"id": id, "action": "updated"})
@@ -1671,6 +2071,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/commands/", s.corsAuth(s.handleCommandPatch))
 	mux.HandleFunc("/groups", s.corsAuth(s.handleGroups))
 	mux.HandleFunc("/groups/", s.corsAuth(s.handleGroup))
+	mux.HandleFunc("/chats/disabled", s.corsAuth(s.handleDisabledChats))
+	mux.HandleFunc("/chats/disabled/", s.corsAuth(s.handleDisabledChatItem))
 	mux.HandleFunc("/moderation/settings", s.corsAuth(s.handleModSettings))
 	mux.HandleFunc("/moderation/enrolled", s.corsAuth(s.handleModEnrolled))
 	mux.HandleFunc("/moderation/enrolled/", s.corsAuth(s.handleModEnrolledItem))

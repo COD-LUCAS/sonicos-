@@ -56,10 +56,14 @@ type ModerationStore interface {
 	ClearWelcomeBackground(ctx context.Context, groupJID string) error
 	RecordActivity(ctx context.Context, groupJID, userJID, displayName string, isSticker bool) error
 	GetTopActivity(ctx context.Context, groupJID string, limit int) ([]ActivityEntry, int, int, error)
+	GetInactiveActivity(ctx context.Context, groupJID string, olderThanUnix int64, limit int) ([]ActivityEntry, error)
 	AddReminder(ctx context.Context, r Reminder) error
 	ListReminders(ctx context.Context, chatJID string) ([]Reminder, error)
 	DeleteReminder(ctx context.Context, chatJID, idPrefix string) (bool, error)
 	PopDueReminders(ctx context.Context, nowUnix int64, limit int) ([]Reminder, error)
+	GetBotSetting(ctx context.Context, key string) (string, bool, error)
+	SetBotSetting(ctx context.Context, key, value string) error
+	ListDisabledChats(ctx context.Context) ([]string, error)
 }
 
 type GroupConfig struct {
@@ -82,13 +86,15 @@ type ActivityEntry struct {
 }
 
 type Reminder struct {
-	ID          string `json:"id"`
-	ChatJID     string `json:"chat_jid"`
-	CreatorJID  string `json:"creator_jid"`
-	Text        string `json:"text"`
-	FireAt      int64  `json:"fire_at"`
-	IntervalSec int64  `json:"interval_sec"`
-	CreatedAt   int64  `json:"created_at"`
+	ID            string    `json:"id"`
+	ChatJID       string    `json:"chat_jid"`
+	CreatorJID    string    `json:"creator_jid"`
+	Text          string    `json:"text"`
+	FireAt        int64     `json:"fire_at"`
+	IntervalSec   int64     `json:"interval_sec"`
+	CreatedAt     int64     `json:"created_at"`
+	MediaScopeKey string    `json:"media_scope_key,omitempty"`
+	MediaKind     MediaKind `json:"media_kind,omitempty"`
 }
 
 type ProfileLookup interface {
@@ -116,12 +122,24 @@ type SavedReactionSticker struct {
 }
 
 type GroupShields struct {
-	AntiLoud         bool    `json:"anti_loud"`
-	AntiLoudDB       float64 `json:"anti_loud_db"`
-	AntiLink         bool    `json:"anti_link"`
-	AntiSpam         bool    `json:"anti_spam"`
-	AntiStickerFlood bool    `json:"anti_sticker_flood"`
-	AntiRaid         bool    `json:"anti_raid"`
+	AntiLoud         bool     `json:"anti_loud"`
+	AntiLoudDB       float64  `json:"anti_loud_db"`
+	AntiLink         bool     `json:"anti_link"`
+	AntiLinkMode     string   `json:"anti_link_mode"`
+	AntiLinkAllow    []string `json:"anti_link_allow,omitempty"`
+	AntiLinkBlock    []string `json:"anti_link_block,omitempty"`
+	AntiWord         bool     `json:"anti_word"`
+	AntiWordMode     string   `json:"anti_word_mode"`
+	AntiWordPreset   bool     `json:"anti_word_preset"`
+	AntiWordList     []string `json:"anti_word_list,omitempty"`
+	AntiStatus       bool     `json:"anti_status"`
+	AntiStatusMode   string   `json:"anti_status_mode"`
+	WarnLimit        int      `json:"warn_limit"`
+	AntiSpam         bool     `json:"anti_spam"`
+	AntiStickerFlood bool     `json:"anti_sticker_flood"`
+	AntiRaid         bool     `json:"anti_raid"`
+	AutoDL           bool     `json:"auto_dl"`
+	AIChatEnabled    bool     `json:"ai_chat_enabled"`
 }
 
 type StagedMedia struct {
@@ -137,28 +155,36 @@ type PollVote struct {
 }
 
 type Message struct {
-	ID                 string
-	Chat               string
-	Sender             string
-	SenderName         string
-	FromMe             bool
-	Text               string
-	Group              bool
-	Timestamp          time.Time
-	MentionedJIDs      []string
-	QuotedSender       string
-	QuotedMessageID    string
-	QuotedFromMe       bool
-	QuotedText         string
-	Sticker            *StickerInfo
-	QuotedSticker      *StickerInfo
-	PollVote           *PollVote
-	MediaSource        MediaSource
-	StickerAudioSource MediaSource
-	GroupService       GroupService
-	ModerationStore    ModerationStore
-	WelcomeService     WelcomeService
-	ProfileLookup      ProfileLookup
+	ID                        string
+	Chat                      string
+	ChatAlt                   string
+	Sender                    string
+	SenderAlt                 string
+	SenderName                string
+	FromMe                    bool
+	Text                      string
+	Group                     bool
+	Timestamp                 time.Time
+	MentionedJIDs             []string
+	QuotedSender              string
+	QuotedMessageID           string
+	QuotedFromMe              bool
+	QuotedText                string
+	Sticker                   *StickerInfo
+	QuotedSticker             *StickerInfo
+	IsViewOnce                bool
+	QuotedViewOnce            bool
+	QuotedViewOnceUnavailable bool
+	IsGroupStatus             bool
+	BotMentioned              bool
+	PollVote                  *PollVote
+	MediaSource               MediaSource
+	QuotedMedia               MediaSource
+	StickerAudioSource        MediaSource
+	GroupService              GroupService
+	ModerationStore           ModerationStore
+	WelcomeService            WelcomeService
+	ProfileLookup             ProfileLookup
 }
 
 type MediaKind string
@@ -226,6 +252,7 @@ type VideoReply struct {
 	FilePath string
 	Thumb    []byte
 	Caption  string
+	Mentions []string
 	Seconds  uint32
 	Width    uint32
 	Height   uint32
@@ -247,11 +274,34 @@ type StickerReaction struct {
 	TargetFromMe      bool
 }
 
+type RichHTMLReply struct {
+	HTML       string
+	BotJID     string
+	Disclaimer string
+	EditBypass *bool
+}
+
 type PollReply struct {
 	Name            string
 	Options         []string
 	SelectableCount int
 	OnSent          func(messageID string)
+}
+
+type AlbumItem struct {
+	Kind     MediaKind
+	Data     []byte
+	FilePath string
+	MIMEType string
+	Caption  string
+	Width    uint32
+	Height   uint32
+	Seconds  uint32
+	Thumb    []byte
+}
+
+type AlbumReply struct {
+	Items []AlbumItem
 }
 
 type Reply struct {
@@ -266,7 +316,9 @@ type Reply struct {
 	Video           *VideoReply
 	VideoNote       *VideoNoteReply
 	Document        *DocumentReply
+	Album           *AlbumReply
 	StickerReaction *StickerReaction
+	RichHTML        *RichHTMLReply
 }
 
 type ParticipantAction string
@@ -308,6 +360,7 @@ type GroupRequest struct {
 
 type GroupService interface {
 	GetInfo(ctx context.Context, groupJID string) (GroupInfo, error)
+	ListJoined(ctx context.Context) ([]GroupInfo, error)
 	UpdateParticipants(ctx context.Context, groupJID string, targets []string, action ParticipantAction) error
 	SetName(ctx context.Context, groupJID, name string) error
 	SetDescription(ctx context.Context, groupJID, description string) error
@@ -338,6 +391,7 @@ type Command struct {
 	Category    string
 	Description string
 	Permission  string
+	Hidden      bool
 	Handler     Handler
 }
 
@@ -345,6 +399,7 @@ type Registry struct {
 	mu           sync.RWMutex
 	commands     map[string]Command
 	watchers     []Watcher
+	dmWatchers   []Watcher
 	pollHandlers []PollHandler
 }
 
@@ -366,6 +421,23 @@ func (r *Registry) Watchers() []Watcher {
 	defer r.mu.RUnlock()
 	out := make([]Watcher, len(r.watchers))
 	copy(out, r.watchers)
+	return out
+}
+
+func (r *Registry) WatchDM(w Watcher) {
+	if w == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.dmWatchers = append(r.dmWatchers, w)
+}
+
+func (r *Registry) DMWatchers() []Watcher {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	out := make([]Watcher, len(r.dmWatchers))
+	copy(out, r.dmWatchers)
 	return out
 }
 

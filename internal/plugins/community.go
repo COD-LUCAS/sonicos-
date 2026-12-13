@@ -10,6 +10,7 @@ import (
 
 	"github.com/SafwanGanz/Sonicos/internal/commands"
 	"github.com/SafwanGanz/Sonicos/internal/functions/welcomecard"
+	"github.com/SafwanGanz/Sonicos/internal/owner"
 	"github.com/SafwanGanz/Sonicos/internal/shared"
 )
 
@@ -31,6 +32,13 @@ func init() {
 			Description: "Show the group activity leaderboard card",
 			Handler:     groupTopCmd,
 		},
+		{
+			Name:        "inactive",
+			Aliases:     []string{"ghosts", "lurkers"},
+			Category:    "Group (Admins)",
+			Description: "List or remove inactive members: !inactive [duration] [kick]",
+			Handler:     inactiveMembersCmd,
+		},
 	} {
 		command.Register(cmd)
 	}
@@ -39,7 +47,7 @@ func init() {
 var activityWriteSem = make(chan struct{}, 32)
 
 func watchGroupActivity(_ context.Context, msg command.Message, _ command.ReplyFunc) error {
-	if !msg.Group || msg.FromMe || msg.ModerationStore == nil {
+	if !msg.Group || msg.FromMe || msg.ModerationStore == nil || owner.IsPrivate() {
 		return nil
 	}
 	store := msg.ModerationStore
@@ -225,4 +233,129 @@ func groupTopCmd(ctx context.Context, msg command.Message, _ []string, reply com
 	}
 
 	return reply(ctx, command.Reply{Text: fallbackCap.String()})
+}
+
+func inactiveMembersCmd(ctx context.Context, msg command.Message, args []string, reply command.ReplyFunc) error {
+	doKick := false
+	durArg := "30d"
+	for _, a := range args {
+		low := strings.ToLower(strings.TrimSpace(a))
+		switch low {
+		case "kick", "remove", "--kick":
+			doKick = true
+		case "":
+		default:
+			durArg = low
+		}
+	}
+
+	info, ok, err := requireGroupAdmin(ctx, msg, reply, doKick)
+	if !ok || err != nil {
+		return err
+	}
+	if msg.ModerationStore == nil {
+		return reply(ctx, command.Reply{Text: "Activity tracking storage is unavailable right now."})
+	}
+
+	dur, err := parseDurationExpr(durArg)
+	if err != nil || dur < time.Hour {
+		return reply(ctx, command.Reply{Text: fmt.Sprintf("Usage: `%sinactive [duration>=1h] [kick]` (e.g. `14d`, `30d`)", botPrefix())})
+	}
+
+	cutoff := time.Now().Add(-dur).Unix()
+	rows, err := msg.ModerationStore.GetInactiveActivity(ctx, msg.Chat, cutoff, 50)
+	if err != nil {
+		slog.Error("get inactive activity", "chat", msg.Chat, "error", err)
+		return reply(ctx, command.Reply{Text: "Couldn't load inactive member activity right now."})
+	}
+
+	participantByUser := make(map[string]command.GroupParticipant, len(info.Participants))
+	for _, p := range info.Participants {
+		participantByUser[jidUser(p.JID)] = p
+		if p.PhoneNumber != "" {
+			participantByUser[jidUser(p.PhoneNumber)] = p
+		}
+		if p.LID != "" {
+			participantByUser[jidUser(p.LID)] = p
+		}
+	}
+	botID := jidUser(info.BotJID)
+	botLID := jidUser(info.BotLID)
+
+	type inactiveTarget struct {
+		jid  string
+		user string
+		age  string
+		msgs int
+	}
+	var targets []inactiveTarget
+	seenUsers := make(map[string]struct{})
+	for _, r := range rows {
+		uid := jidUser(r.UserJID)
+		if uid == "" || uid == botID || (botLID != "" && uid == botLID) {
+			continue
+		}
+		p, inGroup := participantByUser[uid]
+		if !inGroup || p.IsAdmin || p.IsSuperAdmin {
+			continue
+		}
+		canonUser := jidUser(p.JID)
+		if _, dup := seenUsers[canonUser]; dup {
+			continue
+		}
+		seenUsers[canonUser] = struct{}{}
+		ageStr := "unknown"
+		if r.LastSeen > 0 {
+			ageStr = formatDurationShort(time.Since(time.Unix(r.LastSeen, 0))) + " ago"
+		}
+		targets = append(targets, inactiveTarget{
+			jid:  p.JID,
+			user: canonUser,
+			age:  ageStr,
+			msgs: r.Messages,
+		})
+	}
+
+	if len(targets) == 0 {
+		return reply(ctx, command.Reply{Text: fmt.Sprintf("No tracked non-admin members have been inactive for over *%s*.", formatDurationShort(dur))})
+	}
+
+	if !doKick {
+		limit := len(targets)
+		if limit > 25 {
+			limit = 25
+		}
+		var b strings.Builder
+		var mentions []string
+		fmt.Fprintf(&b, "*INACTIVE MEMBERS (>%s): %d*\n%s\n\n", formatDurationShort(dur), len(targets), helpMenuRule)
+		for i := 0; i < limit; i++ {
+			t := targets[i]
+			fmt.Fprintf(&b, "> %d. @%s — last seen %s (%d msgs)\n", i+1, t.user, t.age, t.msgs)
+			mentions = append(mentions, t.jid)
+		}
+		if len(targets) > limit {
+			fmt.Fprintf(&b, "\n_...and %d more._", len(targets)-limit)
+		}
+		fmt.Fprintf(&b, "\n\n_Run `%sinactive %s kick` to remove these inactive members._", botPrefix(), durArg)
+		return reply(ctx, command.Reply{Text: b.String(), Mentions: mentions})
+	}
+
+	const maxKickBatch = 20
+	if len(targets) > maxKickBatch {
+		targets = targets[:maxKickBatch]
+	}
+	kickJIDs := make([]string, 0, len(targets))
+	mentions := make([]string, 0, len(targets))
+	for _, t := range targets {
+		kickJIDs = append(kickJIDs, t.jid)
+		mentions = append(mentions, t.jid)
+	}
+	if err := msg.GroupService.UpdateParticipants(ctx, msg.Chat, kickJIDs, command.ParticipantRemove); err != nil {
+		slog.Error("kick inactive members", "chat", msg.Chat, "count", len(kickJIDs), "error", err)
+		return reply(ctx, command.Reply{Text: fmt.Sprintf("Failed to remove inactive members: %v", err)})
+	}
+	return reply(ctx, command.Reply{
+		Text:     fmt.Sprintf("🧹 Removed *%d* inactive member(s) (>%s quiet).", len(kickJIDs), formatDurationShort(dur)),
+		Mentions: mentions,
+	})
 }

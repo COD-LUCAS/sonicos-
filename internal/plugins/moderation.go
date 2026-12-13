@@ -4,12 +4,15 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/SafwanGanz/Sonicos/internal/commands"
+	"github.com/SafwanGanz/Sonicos/internal/owner"
 )
 
 const (
@@ -20,7 +23,16 @@ const (
 	shieldWarnCooldown = 10
 )
 
-var groupLinkRe = regexp.MustCompile(`(?i)\b(https?://|www\.|chat\.whatsapp\.com/|wa\.me/|t\.me/|discord\.gg/)`)
+var (
+	groupLinkRe    = regexp.MustCompile(`(?i)\b(https?://|www\.|chat\.whatsapp\.com/|wa\.me/|t\.me/|discord\.gg/)`)
+	linkURLTokenRe = regexp.MustCompile(`(?i)(?:https?://|www\.|chat\.whatsapp\.com/|wa\.me/|t\.me/|discord\.gg/)[^\s<>()]+`)
+)
+
+var curatedProfanityPreset = []string{
+	"fuck", "fucking", "motherfucker", "bitch", "asshole",
+	"bastard", "dickhead", "slut", "whore", "cunt",
+	"faggot", "retard", "nigger", "nigga",
+}
 
 func init() {
 	command.Watch(watchBannedStickers)
@@ -71,8 +83,29 @@ func init() {
 		{
 			Name:        "antilink",
 			Category:    "Group (Admins)",
-			Description: "Toggle automatic link blocking for non-admins: on or off",
+			Description: "Block or warn links: on|off|status, mode warn|delete|kick, allow|block <domains>",
 			Handler:     antiLinkCmd,
+		},
+		{
+			Name:        "antiword",
+			Aliases:     []string{"antislang", "badwords"},
+			Category:    "Group (Admins)",
+			Description: "Block custom bad words/slurs: on|off|status, mode warn|delete|kick, preset on|off, add|del|list",
+			Handler:     antiWordCmd,
+		},
+		{
+			Name:        "antistatus",
+			Aliases:     []string{"antigroupstatus", "antimentionstatus"},
+			Category:    "Group (Admins)",
+			Description: "Block WhatsApp group status posts/mentions: on|off|status, mode delete|warn|kick",
+			Handler:     antiStatusCmd,
+		},
+		{
+			Name:        "warnlimit",
+			Aliases:     []string{"maxwarns", "strikelimit"},
+			Category:    "Group (Admins)",
+			Description: "Set warnings before auto-kick (1-20) or view current limit",
+			Handler:     warnLimitCmd,
 		},
 		{
 			Name:        "antispam",
@@ -96,7 +129,7 @@ func init() {
 		},
 		{
 			Name:        "shields",
-			Aliases:     []string{"antistatus"},
+			Aliases:     []string{"shieldstatus"},
 			Category:    "Group (Admins)",
 			Description: "Show active group moderation shields and thresholds",
 			Handler:     shieldsStatusCmd,
@@ -107,10 +140,10 @@ func init() {
 }
 
 func watchBannedStickers(ctx context.Context, msg command.Message, reply command.ReplyFunc) error {
-	if !msg.Group || msg.FromMe || msg.ModerationStore == nil {
+	if !msg.Group || msg.FromMe || msg.ModerationStore == nil || owner.IsPrivate() {
 		return nil
 	}
-	if cfg, err := msg.ModerationStore.GetGroupConfig(ctx, msg.Chat); err == nil && !cfg.ModerationEnabled {
+	if cfg, err := msg.ModerationStore.GetGroupConfig(ctx, msg.Chat); err == nil && (!cfg.BotEnabled || !cfg.ModerationEnabled) {
 		return nil
 	}
 
@@ -134,7 +167,7 @@ func watchBannedStickers(ctx context.Context, msg command.Message, reply command
 		slog.Warn("load group shields", "chat", msg.Chat, "error", err)
 		return nil
 	}
-	if !shields.AntiLoud && !shields.AntiLink && !shields.AntiSpam && !shields.AntiStickerFlood {
+	if !shields.AntiLoud && !shields.AntiLink && !shields.AntiWord && !shields.AntiStatus && !shields.AntiSpam && !shields.AntiStickerFlood {
 		return nil
 	}
 	if msg.GroupService == nil {
@@ -147,7 +180,9 @@ func watchBannedStickers(ctx context.Context, msg command.Message, reply command
 	}
 
 	userID := jidUser(msg.Sender)
-	isAdmin := isParticipantAdmin(info, msg.Sender)
+	isAdmin := owner.IsAuthorized(msg.FromMe, msg.Sender, msg.SenderAlt) ||
+		isParticipantAdmin(info, msg.Sender) ||
+		isParticipantAdmin(info, msg.SenderAlt)
 	botIsAdmin := isBotAdmin(info)
 
 	if shields.AntiLoud {
@@ -160,17 +195,38 @@ func watchBannedStickers(ctx context.Context, msg command.Message, reply command
 		return nil
 	}
 
-	if shields.AntiLink && msg.Text != "" && containsLink(msg.Text) {
-		if botIsAdmin {
-			return enforceMemberViolation(ctx, msg, userID, "sent a blocked link", reply)
+	warnLimit := effectiveWarnLimit(shields)
+
+	if shields.AntiStatus && msg.IsGroupStatus {
+		mode := shields.AntiStatusMode
+		if mode == "" {
+			mode = "delete"
 		}
-		if w, _ := msg.ModerationStore.IncrementRate(ctx, msg.Chat, "link_warn", userID, shieldWarnCooldown); w == 1 {
-			return reply(ctx, command.Reply{
-				Text:     fmt.Sprintf("⚠️ @%s, links are not allowed in this group.", userID),
-				Mentions: []string{msg.Sender},
-			})
+		return applyShieldViolation(ctx, msg, userID, "posted a group status mention", mode, "status_warn", warnLimit, botIsAdmin, reply)
+	}
+
+	if shields.AntiLink && msg.Text != "" {
+		if blocked, matched := shouldBlockLink(msg.Text, shields); blocked {
+			reason := "sent a blocked link"
+			if matched != "" {
+				reason = fmt.Sprintf("sent a blocked link (%s)", matched)
+			}
+			mode := shields.AntiLinkMode
+			if mode == "" {
+				mode = "warn"
+			}
+			return applyShieldViolation(ctx, msg, userID, reason, mode, "link_warn", warnLimit, botIsAdmin, reply)
 		}
-		return nil
+	}
+
+	if shields.AntiWord && msg.Text != "" {
+		if matched, blocked := findBlockedWord(msg.Text, shields); blocked {
+			mode := shields.AntiWordMode
+			if mode == "" {
+				mode = "warn"
+			}
+			return applyShieldViolation(ctx, msg, userID, fmt.Sprintf("used a blocked word (%q)", matched), mode, "word_warn", warnLimit, botIsAdmin, reply)
+		}
 	}
 
 	if shields.AntiStickerFlood && msg.Sticker != nil {
@@ -258,14 +314,18 @@ func handleBlacklistedStickerMatch(ctx context.Context, msg command.Message, ent
 	if err != nil {
 		return err
 	}
+	warnLimit := maxStickerStrikes
+	if shields, serr := msg.ModerationStore.GetShields(ctx, msg.Chat); serr == nil {
+		warnLimit = effectiveWarnLimit(shields)
+	}
 
 	if err := msg.GroupService.RevokeMessage(ctx, msg.Chat, msg.Sender, msg.ID); err != nil {
 		slog.Error("revoke blacklisted sticker", "chat", msg.Chat, "message_id", msg.ID, "error", err)
 	}
-	if strikes >= maxStickerStrikes {
+	if strikes >= warnLimit {
 		warnText := fmt.Sprintf(
 			"@%s sent a blacklisted sticker and reached %d/%d warnings — removing from the group.%s",
-			userID, strikes, maxStickerStrikes, reasonSuffix,
+			userID, strikes, warnLimit, reasonSuffix,
 		)
 		if err := reply(ctx, command.Reply{Text: warnText, Mentions: []string{msg.Sender}}); err != nil {
 			return err
@@ -282,7 +342,7 @@ func handleBlacklistedStickerMatch(ctx context.Context, msg command.Message, ent
 
 	warnText := fmt.Sprintf(
 		"⚠️ @%s, that sticker is blacklisted in this group and was deleted. Warning %d/%d (auto-removal at %d).%s",
-		userID, strikes, maxStickerStrikes, maxStickerStrikes, reasonSuffix,
+		userID, strikes, warnLimit, warnLimit, reasonSuffix,
 	)
 	return reply(ctx, command.Reply{Text: warnText, Mentions: []string{msg.Sender}})
 }
@@ -342,6 +402,78 @@ func checkAntiLoud(
 	return true, enforceMemberViolation(ctx, msg, userID, fmt.Sprintf("sent extremely loud audio (%.1f dB)", meanDB), reply)
 }
 
+func effectiveWarnLimit(shields command.GroupShields) int {
+	if shields.WarnLimit >= 1 && shields.WarnLimit <= 20 {
+		return shields.WarnLimit
+	}
+	return maxStickerStrikes
+}
+
+func applyShieldViolation(ctx context.Context, msg command.Message, userID, reason, mode, warnBucket string, warnLimit int, botIsAdmin bool, reply command.ReplyFunc) error {
+	mode = strings.ToLower(strings.TrimSpace(mode))
+	switch mode {
+	case "delete":
+		if botIsAdmin && msg.GroupService != nil {
+			if err := msg.GroupService.RevokeMessage(ctx, msg.Chat, msg.Sender, msg.ID); err != nil {
+				slog.Warn("revoke shield violation", "chat", msg.Chat, "message_id", msg.ID, "error", err)
+			}
+			if w, _ := msg.ModerationStore.IncrementRate(ctx, msg.Chat, warnBucket, userID, shieldWarnCooldown); w == 1 {
+				return reply(ctx, command.Reply{
+					Text:     fmt.Sprintf("⚠️ @%s %s and the message was deleted.", userID, reason),
+					Mentions: []string{msg.Sender},
+				})
+			}
+			return nil
+		}
+		if w, _ := msg.ModerationStore.IncrementRate(ctx, msg.Chat, warnBucket, userID, shieldWarnCooldown); w == 1 {
+			return reply(ctx, command.Reply{
+				Text:     fmt.Sprintf("⚠️ @%s %s (not permitted here).", userID, reason),
+				Mentions: []string{msg.Sender},
+			})
+		}
+		return nil
+	case "kick":
+		if !botIsAdmin || msg.GroupService == nil {
+			if w, _ := msg.ModerationStore.IncrementRate(ctx, msg.Chat, warnBucket, userID, shieldWarnCooldown); w == 1 {
+				return reply(ctx, command.Reply{
+					Text:     fmt.Sprintf("⚠️ @%s %s (promote bot to admin to auto-remove).", userID, reason),
+					Mentions: []string{msg.Sender},
+				})
+			}
+			return nil
+		}
+		if err := msg.GroupService.RevokeMessage(ctx, msg.Chat, msg.Sender, msg.ID); err != nil {
+			slog.Warn("revoke before instant kick", "chat", msg.Chat, "message_id", msg.ID, "error", err)
+		}
+		if err := reply(ctx, command.Reply{
+			Text:     fmt.Sprintf("🚫 @%s %s — removing from the group.", userID, reason),
+			Mentions: []string{msg.Sender},
+		}); err != nil {
+			return err
+		}
+		if err := msg.GroupService.UpdateParticipants(ctx, msg.Chat, []string{msg.Sender}, command.ParticipantRemove); err != nil {
+			slog.Error("kick user on shield violation", "chat", msg.Chat, "user", msg.Sender, "error", err)
+			return reply(ctx, command.Reply{Text: "Could not remove the user automatically; please remove them manually."})
+		}
+		_ = msg.ModerationStore.ResetStrikes(ctx, msg.Chat, userID)
+		return nil
+	default:
+		if !botIsAdmin || msg.GroupService == nil {
+			if w, _ := msg.ModerationStore.IncrementRate(ctx, msg.Chat, warnBucket, userID, shieldWarnCooldown); w == 1 {
+				return reply(ctx, command.Reply{
+					Text:     fmt.Sprintf("⚠️ @%s %s (not permitted in this group).", userID, reason),
+					Mentions: []string{msg.Sender},
+				})
+			}
+			return nil
+		}
+		if err := msg.GroupService.RevokeMessage(ctx, msg.Chat, msg.Sender, msg.ID); err != nil {
+			slog.Warn("revoke violating message", "chat", msg.Chat, "message_id", msg.ID, "error", err)
+		}
+		return enforceStrikeOnlyWithLimit(ctx, msg, userID, reason, warnLimit, reply)
+	}
+}
+
 func enforceMemberViolation(ctx context.Context, msg command.Message, userID, reason string, reply command.ReplyFunc) error {
 	if err := msg.GroupService.RevokeMessage(ctx, msg.Chat, msg.Sender, msg.ID); err != nil {
 		slog.Warn("revoke violating message", "chat", msg.Chat, "message_id", msg.ID, "error", err)
@@ -350,14 +482,27 @@ func enforceMemberViolation(ctx context.Context, msg command.Message, userID, re
 }
 
 func enforceStrikeOnly(ctx context.Context, msg command.Message, userID, reason string, reply command.ReplyFunc) error {
+	warnLimit := maxStickerStrikes
+	if msg.ModerationStore != nil {
+		if shields, err := msg.ModerationStore.GetShields(ctx, msg.Chat); err == nil {
+			warnLimit = effectiveWarnLimit(shields)
+		}
+	}
+	return enforceStrikeOnlyWithLimit(ctx, msg, userID, reason, warnLimit, reply)
+}
+
+func enforceStrikeOnlyWithLimit(ctx context.Context, msg command.Message, userID, reason string, warnLimit int, reply command.ReplyFunc) error {
+	if warnLimit <= 0 {
+		warnLimit = maxStickerStrikes
+	}
 	strikes, err := msg.ModerationStore.AddStrike(ctx, msg.Chat, userID)
 	if err != nil {
 		return err
 	}
-	if strikes >= maxStickerStrikes {
+	if strikes >= warnLimit {
 		warnText := fmt.Sprintf(
 			"@%s %s and reached %d/%d warnings — removing from the group.",
-			userID, reason, strikes, maxStickerStrikes,
+			userID, reason, strikes, warnLimit,
 		)
 		if err := reply(ctx, command.Reply{Text: warnText, Mentions: []string{msg.Sender}}); err != nil {
 			return err
@@ -371,13 +516,145 @@ func enforceStrikeOnly(ctx context.Context, msg command.Message, userID, reason 
 	}
 	warnText := fmt.Sprintf(
 		"⚠️ @%s %s and the message was deleted. Warning %d/%d (auto-removal at %d).",
-		userID, reason, strikes, maxStickerStrikes, maxStickerStrikes,
+		userID, reason, strikes, warnLimit, warnLimit,
 	)
 	return reply(ctx, command.Reply{Text: warnText, Mentions: []string{msg.Sender}})
 }
 
 func containsLink(text string) bool {
 	return groupLinkRe.MatchString(text)
+}
+
+func normalizeDomainPattern(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	s = strings.TrimPrefix(s, "https://")
+	s = strings.TrimPrefix(s, "http://")
+	s = strings.TrimPrefix(s, "*.")
+	if idx := strings.IndexAny(s, "/?#"); idx >= 0 {
+		s = s[:idx]
+	}
+	if host, _, ok := strings.Cut(s, ":"); ok && host != "" {
+		s = host
+	}
+	s = strings.TrimPrefix(s, "www.")
+	s = strings.Trim(s, ".,;:\"'()[]<>")
+	return s
+}
+
+func domainMatchesPattern(host, pattern string) bool {
+	if host == "" || pattern == "" {
+		return false
+	}
+	return host == pattern || strings.HasSuffix(host, "."+pattern)
+}
+
+func extractURLHost(token string) string {
+	raw := strings.TrimRight(strings.TrimSpace(token), ".,;:!?)'\"")
+	if raw == "" {
+		return ""
+	}
+	if !strings.Contains(raw, "://") {
+		raw = "https://" + raw
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return normalizeDomainPattern(token)
+	}
+	return normalizeDomainPattern(u.Hostname())
+}
+
+func shouldBlockLink(text string, shields command.GroupShields) (bool, string) {
+	tokens := linkURLTokenRe.FindAllString(text, -1)
+	hosts := make([]string, 0, len(tokens))
+	for _, tok := range tokens {
+		if h := extractURLHost(tok); h != "" {
+			hosts = append(hosts, h)
+		}
+	}
+
+	if len(shields.AntiLinkBlock) > 0 {
+		for _, field := range strings.Fields(text) {
+			cand := normalizeDomainPattern(field)
+			if cand == "" || !strings.Contains(cand, ".") {
+				continue
+			}
+			for _, pat := range shields.AntiLinkBlock {
+				if domainMatchesPattern(cand, pat) {
+					hosts = append(hosts, cand)
+					break
+				}
+			}
+		}
+	}
+
+	if len(hosts) == 0 {
+		if containsLink(text) && len(shields.AntiLinkBlock) == 0 {
+			return true, ""
+		}
+		return false, ""
+	}
+
+	isAllowed := func(h string) bool {
+		for _, allow := range shields.AntiLinkAllow {
+			if domainMatchesPattern(h, allow) {
+				return true
+			}
+		}
+		return false
+	}
+
+	for _, h := range hosts {
+		if isAllowed(h) {
+			continue
+		}
+		if len(shields.AntiLinkBlock) == 0 {
+			return true, h
+		}
+		for _, pat := range shields.AntiLinkBlock {
+			if domainMatchesPattern(h, pat) {
+				return true, h
+			}
+		}
+	}
+	return false, ""
+}
+
+func findBlockedWord(text string, shields command.GroupShields) (string, bool) {
+	var words []string
+	words = append(words, shields.AntiWordList...)
+	if shields.AntiWordPreset {
+		words = append(words, curatedProfanityPreset...)
+	}
+	if len(words) == 0 {
+		return "", false
+	}
+
+	lower := strings.ToLower(text)
+	tokens := strings.FieldsFunc(lower, func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsDigit(r)
+	})
+	tokenSet := make(map[string]struct{}, len(tokens))
+	for _, tok := range tokens {
+		tokenSet[tok] = struct{}{}
+	}
+
+	for _, w := range words {
+		term := strings.ToLower(strings.TrimSpace(w))
+		if term == "" {
+			continue
+		}
+		if !strings.ContainsAny(term, " \t-_.") {
+			if _, ok := tokenSet[term]; ok {
+				return term, true
+			}
+			continue
+		}
+		pattern := `(?i)(?:^|[^a-z0-9])` + regexp.QuoteMeta(term) + `(?:$|[^a-z0-9])`
+		if matched, _ := regexp.MatchString(pattern, lower); matched {
+			return term, true
+		}
+	}
+	return "", false
 }
 
 func resolveQuotedStickerInfo(ctx context.Context, msg command.Message) command.StickerInfo {
@@ -558,6 +835,10 @@ func warningsCmd(ctx context.Context, msg command.Message, args []string, reply 
 		return reply(ctx, command.Reply{Text: "Sticker moderation storage is unavailable right now."})
 	}
 
+	warnLimit := maxStickerStrikes
+	if shields, err := msg.ModerationStore.GetShields(ctx, msg.Chat); err == nil {
+		warnLimit = effectiveWarnLimit(shields)
+	}
 	targets := resolveTargets(msg, args)
 	if len(targets) == 0 {
 		targets = []string{msg.Sender}
@@ -571,7 +852,7 @@ func warningsCmd(ctx context.Context, msg command.Message, args []string, reply 
 			slog.Error("get warnings", "chat", msg.Chat, "user", uid, "error", err)
 			return reply(ctx, command.Reply{Text: "Couldn't load warnings right now."})
 		}
-		lines = append(lines, fmt.Sprintf("> @%s: *%d/%d*", uid, count, maxStickerStrikes))
+		lines = append(lines, fmt.Sprintf("> @%s: *%d/%d*", uid, count, warnLimit))
 		if strings.Contains(t, "@") {
 			mentions = append(mentions, t)
 		}
@@ -645,7 +926,341 @@ func antiLoudCmd(ctx context.Context, msg command.Message, args []string, reply 
 }
 
 func antiLinkCmd(ctx context.Context, msg command.Message, args []string, reply command.ReplyFunc) error {
-	return toggleShieldCmd(ctx, msg, args, reply, "anti_link", "antilink", "Anti-Link shield")
+	if _, ok, err := requireGroupAdmin(ctx, msg, reply, false); !ok || err != nil {
+		return err
+	}
+	if msg.ModerationStore == nil {
+		return reply(ctx, command.Reply{Text: "Moderation storage is unavailable right now."})
+	}
+	shields, err := msg.ModerationStore.GetShields(ctx, msg.Chat)
+	if err != nil {
+		return reply(ctx, command.Reply{Text: "Couldn't load anti-link settings."})
+	}
+	p := botPrefix()
+	if len(args) == 0 || strings.EqualFold(args[0], "status") {
+		allowStr := "_none_"
+		if len(shields.AntiLinkAllow) > 0 {
+			allowStr = strings.Join(shields.AntiLinkAllow, ", ")
+		}
+		blockStr := "_all links_"
+		if len(shields.AntiLinkBlock) > 0 {
+			blockStr = strings.Join(shields.AntiLinkBlock, ", ")
+		}
+		return reply(ctx, command.Reply{
+			Text: fmt.Sprintf(
+				"🔗 *Anti-Link Shield:* *%s* _(mode: %s)_\n"+
+					"> Allowed domains: %s\n"+
+					"> Blocked scope: %s\n\n"+
+					"Commands:\n"+
+					"• `%santilink on|off`\n"+
+					"• `%santilink mode warn|delete|kick`\n"+
+					"• `%santilink allow <domains|clear>`\n"+
+					"• `%santilink block <domains|clear>`",
+				boolLabel(shields.AntiLink, "ON", "OFF"), shields.AntiLinkMode,
+				allowStr, blockStr, p, p, p, p,
+			),
+		})
+	}
+
+	sub := strings.ToLower(strings.TrimSpace(args[0]))
+	switch sub {
+	case "on", "enable", "true":
+		if err := msg.ModerationStore.SetShield(ctx, msg.Chat, "anti_link", "1"); err != nil {
+			return reply(ctx, command.Reply{Text: "Couldn't enable anti-link."})
+		}
+		return reply(ctx, command.Reply{Text: fmt.Sprintf("🔗 *Anti-Link* turned *ON* (mode: `%s`).", shields.AntiLinkMode)})
+	case "off", "disable", "false":
+		if err := msg.ModerationStore.SetShield(ctx, msg.Chat, "anti_link", "0"); err != nil {
+			return reply(ctx, command.Reply{Text: "Couldn't disable anti-link."})
+		}
+		return reply(ctx, command.Reply{Text: "🔗 *Anti-Link* turned *OFF*."})
+	case "mode":
+		if len(args) < 2 {
+			return reply(ctx, command.Reply{Text: fmt.Sprintf("Usage: `%santilink mode <warn|delete|kick>`", p)})
+		}
+		mode := strings.ToLower(strings.TrimSpace(args[1]))
+		if mode != "warn" && mode != "delete" && mode != "kick" {
+			return reply(ctx, command.Reply{Text: "Mode must be `warn`, `delete`, or `kick`."})
+		}
+		if err := msg.ModerationStore.SetShield(ctx, msg.Chat, "anti_link_mode", mode); err != nil {
+			return reply(ctx, command.Reply{Text: "Couldn't update anti-link mode."})
+		}
+		return reply(ctx, command.Reply{Text: fmt.Sprintf("🔗 Anti-Link mode set to *%s*.", mode)})
+	case "allow":
+		return updateDomainListShield(ctx, msg, "anti_link_allow", "Allowed domains", shields.AntiLinkAllow, args[1:], reply, p+"antilink allow")
+	case "block":
+		return updateDomainListShield(ctx, msg, "anti_link_block", "Blocked domains", shields.AntiLinkBlock, args[1:], reply, p+"antilink block")
+	default:
+		return reply(ctx, command.Reply{Text: fmt.Sprintf("Usage: `%santilink <on|off|status|mode|allow|block>`", p)})
+	}
+}
+
+func updateDomainListShield(ctx context.Context, msg command.Message, field, label string, current, args []string, reply command.ReplyFunc, usage string) error {
+	if len(args) == 0 || strings.EqualFold(args[0], "list") {
+		if len(current) == 0 {
+			return reply(ctx, command.Reply{Text: fmt.Sprintf("%s: _none_\nUsage: `%s <domain1,domain2|clear>`", label, usage)})
+		}
+		return reply(ctx, command.Reply{Text: fmt.Sprintf("*%s (%d):* `%s`", label, len(current), strings.Join(current, "`, `"))})
+	}
+	if strings.EqualFold(args[0], "clear") || strings.EqualFold(args[0], "reset") {
+		if err := msg.ModerationStore.SetShield(ctx, msg.Chat, field, ""); err != nil {
+			return reply(ctx, command.Reply{Text: "Couldn't update domain list."})
+		}
+		return reply(ctx, command.Reply{Text: fmt.Sprintf("Cleared %s.", strings.ToLower(label))})
+	}
+	if strings.EqualFold(args[0], "del") || strings.EqualFold(args[0], "remove") {
+		toRemove := parseNormalizedCSVTokens(args[1:], normalizeDomainPattern)
+		updated := removeTokens(current, toRemove)
+		if err := msg.ModerationStore.SetShield(ctx, msg.Chat, field, strings.Join(updated, ",")); err != nil {
+			return reply(ctx, command.Reply{Text: "Couldn't update domain list."})
+		}
+		return reply(ctx, command.Reply{Text: fmt.Sprintf("Updated %s (%d remaining).", strings.ToLower(label), len(updated))})
+	}
+	if strings.EqualFold(args[0], "add") {
+		args = args[1:]
+	}
+	added := parseNormalizedCSVTokens(args, normalizeDomainPattern)
+	if len(added) == 0 {
+		return reply(ctx, command.Reply{Text: fmt.Sprintf("Usage: `%s <domain1,domain2|clear|del domain>`", usage)})
+	}
+	updated := mergeUniqueTokens(current, added)
+	if err := msg.ModerationStore.SetShield(ctx, msg.Chat, field, strings.Join(updated, ",")); err != nil {
+		return reply(ctx, command.Reply{Text: "Couldn't update domain list."})
+	}
+	return reply(ctx, command.Reply{Text: fmt.Sprintf("✅ %s: `%s`", label, strings.Join(updated, "`, `"))})
+}
+
+func antiWordCmd(ctx context.Context, msg command.Message, args []string, reply command.ReplyFunc) error {
+	if _, ok, err := requireGroupAdmin(ctx, msg, reply, false); !ok || err != nil {
+		return err
+	}
+	if msg.ModerationStore == nil {
+		return reply(ctx, command.Reply{Text: "Moderation storage is unavailable right now."})
+	}
+	shields, err := msg.ModerationStore.GetShields(ctx, msg.Chat)
+	if err != nil {
+		return reply(ctx, command.Reply{Text: "Couldn't load anti-word settings."})
+	}
+	p := botPrefix()
+	if len(args) == 0 || strings.EqualFold(args[0], "status") || strings.EqualFold(args[0], "list") {
+		wordList := "_none_"
+		if len(shields.AntiWordList) > 0 {
+			wordList = "`" + strings.Join(shields.AntiWordList, "`, `") + "`"
+		}
+		return reply(ctx, command.Reply{
+			Text: fmt.Sprintf(
+				"🤬 *Anti-Word Filter:* *%s* _(mode: %s)_\n"+
+					"> Built-in Preset: *%s*\n"+
+					"> Custom Words (%d): %s\n\n"+
+					"Commands:\n"+
+					"• `%santiword on|off`\n"+
+					"• `%santiword mode warn|delete|kick`\n"+
+					"• `%santiword preset on|off`\n"+
+					"• `%santiword add <words...>` · `%santiword del <words...>` · `%santiword clear`",
+				boolLabel(shields.AntiWord, "ON", "OFF"), shields.AntiWordMode,
+				boolLabel(shields.AntiWordPreset, "ON", "OFF"),
+				len(shields.AntiWordList), wordList,
+				p, p, p, p, p, p,
+			),
+		})
+	}
+
+	sub := strings.ToLower(strings.TrimSpace(args[0]))
+	switch sub {
+	case "on", "enable", "true":
+		if err := msg.ModerationStore.SetShield(ctx, msg.Chat, "anti_word", "1"); err != nil {
+			return reply(ctx, command.Reply{Text: "Couldn't enable anti-word."})
+		}
+		return reply(ctx, command.Reply{Text: fmt.Sprintf("🤬 *Anti-Word* turned *ON* (mode: `%s`).", shields.AntiWordMode)})
+	case "off", "disable", "false":
+		if err := msg.ModerationStore.SetShield(ctx, msg.Chat, "anti_word", "0"); err != nil {
+			return reply(ctx, command.Reply{Text: "Couldn't disable anti-word."})
+		}
+		return reply(ctx, command.Reply{Text: "🤬 *Anti-Word* turned *OFF*."})
+	case "mode":
+		if len(args) < 2 {
+			return reply(ctx, command.Reply{Text: fmt.Sprintf("Usage: `%santiword mode <warn|delete|kick>`", p)})
+		}
+		mode := strings.ToLower(strings.TrimSpace(args[1]))
+		if mode != "warn" && mode != "delete" && mode != "kick" {
+			return reply(ctx, command.Reply{Text: "Mode must be `warn`, `delete`, or `kick`."})
+		}
+		if err := msg.ModerationStore.SetShield(ctx, msg.Chat, "anti_word_mode", mode); err != nil {
+			return reply(ctx, command.Reply{Text: "Couldn't update anti-word mode."})
+		}
+		return reply(ctx, command.Reply{Text: fmt.Sprintf("🤬 Anti-Word mode set to *%s*.", mode)})
+	case "preset":
+		if len(args) < 2 {
+			return reply(ctx, command.Reply{Text: fmt.Sprintf("Usage: `%santiword preset <on|off>`", p)})
+		}
+		enable, ok := parseOnOff(args[1])
+		if !ok {
+			return reply(ctx, command.Reply{Text: fmt.Sprintf("Usage: `%santiword preset <on|off>`", p)})
+		}
+		val := "0"
+		if enable {
+			val = "1"
+			_ = msg.ModerationStore.SetShield(ctx, msg.Chat, "anti_word", "1")
+		}
+		if err := msg.ModerationStore.SetShield(ctx, msg.Chat, "anti_word_preset", val); err != nil {
+			return reply(ctx, command.Reply{Text: "Couldn't update anti-word preset."})
+		}
+		return reply(ctx, command.Reply{Text: fmt.Sprintf("🤬 Anti-Word built-in preset turned *%s*.", boolLabel(enable, "ON", "OFF"))})
+	case "add":
+		added := parseNormalizedCSVTokens(args[1:], func(s string) string { return strings.ToLower(strings.TrimSpace(s)) })
+		if len(added) == 0 {
+			return reply(ctx, command.Reply{Text: fmt.Sprintf("Usage: `%santiword add word1, word2`", p)})
+		}
+		updated := mergeUniqueTokens(shields.AntiWordList, added)
+		if err := msg.ModerationStore.SetShield(ctx, msg.Chat, "anti_word_list", strings.Join(updated, ",")); err != nil {
+			return reply(ctx, command.Reply{Text: "Couldn't save custom blocked words."})
+		}
+		_ = msg.ModerationStore.SetShield(ctx, msg.Chat, "anti_word", "1")
+		return reply(ctx, command.Reply{Text: fmt.Sprintf("✅ Added %d word(s). Total custom words: %d (Anti-Word ON).", len(added), len(updated))})
+	case "del", "remove":
+		toRemove := parseNormalizedCSVTokens(args[1:], func(s string) string { return strings.ToLower(strings.TrimSpace(s)) })
+		if len(toRemove) == 0 {
+			return reply(ctx, command.Reply{Text: fmt.Sprintf("Usage: `%santiword del word1, word2`", p)})
+		}
+		updated := removeTokens(shields.AntiWordList, toRemove)
+		if err := msg.ModerationStore.SetShield(ctx, msg.Chat, "anti_word_list", strings.Join(updated, ",")); err != nil {
+			return reply(ctx, command.Reply{Text: "Couldn't update blocked words list."})
+		}
+		return reply(ctx, command.Reply{Text: fmt.Sprintf("✅ Removed matching word(s). Total custom words: %d.", len(updated))})
+	case "clear", "reset":
+		if err := msg.ModerationStore.SetShield(ctx, msg.Chat, "anti_word_list", ""); err != nil {
+			return reply(ctx, command.Reply{Text: "Couldn't clear blocked words."})
+		}
+		return reply(ctx, command.Reply{Text: "Cleared all custom blocked words."})
+	default:
+		return reply(ctx, command.Reply{Text: fmt.Sprintf("Usage: `%santiword <on|off|mode|preset|add|del|list|clear>`", p)})
+	}
+}
+
+func antiStatusCmd(ctx context.Context, msg command.Message, args []string, reply command.ReplyFunc) error {
+	if _, ok, err := requireGroupAdmin(ctx, msg, reply, false); !ok || err != nil {
+		return err
+	}
+	if msg.ModerationStore == nil {
+		return reply(ctx, command.Reply{Text: "Moderation storage is unavailable right now."})
+	}
+	shields, err := msg.ModerationStore.GetShields(ctx, msg.Chat)
+	if err != nil {
+		return reply(ctx, command.Reply{Text: "Couldn't load anti-status settings."})
+	}
+	p := botPrefix()
+	if len(args) == 0 || strings.EqualFold(args[0], "status") {
+		return reply(ctx, command.Reply{
+			Text: fmt.Sprintf(
+				"📢 *Anti-Status Mention Shield:* *%s* _(mode: %s)_\nUsage: `%santistatus on|off` · `%santistatus mode delete|warn|kick`",
+				boolLabel(shields.AntiStatus, "ON", "OFF"), shields.AntiStatusMode, p, p,
+			),
+		})
+	}
+	sub := strings.ToLower(strings.TrimSpace(args[0]))
+	switch sub {
+	case "on", "enable", "true":
+		if err := msg.ModerationStore.SetShield(ctx, msg.Chat, "anti_status", "1"); err != nil {
+			return reply(ctx, command.Reply{Text: "Couldn't enable anti-status."})
+		}
+		return reply(ctx, command.Reply{Text: fmt.Sprintf("📢 *Anti-Status* turned *ON* (mode: `%s`).", shields.AntiStatusMode)})
+	case "off", "disable", "false":
+		if err := msg.ModerationStore.SetShield(ctx, msg.Chat, "anti_status", "0"); err != nil {
+			return reply(ctx, command.Reply{Text: "Couldn't disable anti-status."})
+		}
+		return reply(ctx, command.Reply{Text: "📢 *Anti-Status* turned *OFF*."})
+	case "mode":
+		if len(args) < 2 {
+			return reply(ctx, command.Reply{Text: fmt.Sprintf("Usage: `%santistatus mode <delete|warn|kick>`", p)})
+		}
+		mode := strings.ToLower(strings.TrimSpace(args[1]))
+		if mode != "delete" && mode != "warn" && mode != "kick" {
+			return reply(ctx, command.Reply{Text: "Mode must be `delete`, `warn`, or `kick`."})
+		}
+		if err := msg.ModerationStore.SetShield(ctx, msg.Chat, "anti_status_mode", mode); err != nil {
+			return reply(ctx, command.Reply{Text: "Couldn't update anti-status mode."})
+		}
+		return reply(ctx, command.Reply{Text: fmt.Sprintf("📢 Anti-Status mode set to *%s*.", mode)})
+	default:
+		return reply(ctx, command.Reply{Text: fmt.Sprintf("Usage: `%santistatus <on|off|status|mode delete|warn|kick>`", p)})
+	}
+}
+
+func warnLimitCmd(ctx context.Context, msg command.Message, args []string, reply command.ReplyFunc) error {
+	if _, ok, err := requireGroupAdmin(ctx, msg, reply, false); !ok || err != nil {
+		return err
+	}
+	if msg.ModerationStore == nil {
+		return reply(ctx, command.Reply{Text: "Moderation storage is unavailable right now."})
+	}
+	shields, err := msg.ModerationStore.GetShields(ctx, msg.Chat)
+	if err != nil {
+		return reply(ctx, command.Reply{Text: "Couldn't load warn limit."})
+	}
+	limit := effectiveWarnLimit(shields)
+	if len(args) == 0 {
+		return reply(ctx, command.Reply{
+			Text: fmt.Sprintf("⚠️ Current warning threshold: *%d strikes* before auto-kick.\nSet: `%swarnlimit <1-20>`", limit, botPrefix()),
+		})
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(args[0]))
+	if err != nil || n < 1 || n > 20 {
+		return reply(ctx, command.Reply{Text: fmt.Sprintf("Usage: `%swarnlimit <1-20>`", botPrefix())})
+	}
+	if err := msg.ModerationStore.SetShield(ctx, msg.Chat, "warn_limit", strconv.Itoa(n)); err != nil {
+		return reply(ctx, command.Reply{Text: "Couldn't update warning limit."})
+	}
+	return reply(ctx, command.Reply{Text: fmt.Sprintf("⚠️ Group warning threshold set to *%d*.", n)})
+}
+
+func parseNormalizedCSVTokens(args []string, norm func(string) string) []string {
+	joined := strings.Join(args, ",")
+	var out []string
+	seen := make(map[string]struct{})
+	for _, part := range strings.Split(joined, ",") {
+		val := norm(part)
+		if val == "" {
+			continue
+		}
+		if _, ok := seen[val]; ok {
+			continue
+		}
+		seen[val] = struct{}{}
+		out = append(out, val)
+	}
+	return out
+}
+
+func mergeUniqueTokens(existing, extra []string) []string {
+	seen := make(map[string]struct{}, len(existing)+len(extra))
+	var out []string
+	for _, item := range existing {
+		if _, ok := seen[item]; !ok && item != "" {
+			seen[item] = struct{}{}
+			out = append(out, item)
+		}
+	}
+	for _, item := range extra {
+		if _, ok := seen[item]; !ok && item != "" {
+			seen[item] = struct{}{}
+			out = append(out, item)
+		}
+	}
+	return out
+}
+
+func removeTokens(existing, remove []string) []string {
+	drop := make(map[string]struct{}, len(remove))
+	for _, r := range remove {
+		drop[r] = struct{}{}
+	}
+	var out []string
+	for _, item := range existing {
+		if _, ok := drop[item]; !ok {
+			out = append(out, item)
+		}
+	}
+	return out
 }
 
 func antiSpamCmd(ctx context.Context, msg command.Message, args []string, reply command.ReplyFunc) error {
@@ -702,13 +1317,25 @@ func shieldsStatusCmd(ctx context.Context, msg command.Message, _ []string, repl
 	}
 	return reply(ctx, command.Reply{
 		Text: fmt.Sprintf(
-			"*GROUP SHIELDS*\n%s\n\n> *Anti-Loud:* %s (%.1f dB)\n> *Anti-Link:* %s\n> *Anti-Spam:* %s (>%d msgs/%ds)\n> *Sticker Flood:* %s (>%d stk/%ds)\n> *Anti-Raid:* %s (≥5 joins/10s)\n\n`■ SONICOS · SHIELDS`",
+			"*GROUP SHIELDS*\n%s\n\n"+
+				"> *Anti-Loud:* %s (%.1f dB)\n"+
+				"> *Anti-Link:* %s _(mode: %s · allow: %d · block: %d)_\n"+
+				"> *Anti-Word:* %s _(mode: %s · words: %d · preset: %s)_\n"+
+				"> *Anti-Status:* %s _(mode: %s)_\n"+
+				"> *Anti-Spam:* %s (>%d msgs/%ds)\n"+
+				"> *Sticker Flood:* %s (>%d stk/%ds)\n"+
+				"> *Anti-Raid:* %s (≥5 joins/10s)\n"+
+				"> *Warn Limit:* %d strikes\n\n"+
+				"`■ SONICOS · SHIELDS`",
 			helpMenuRule,
 			boolLabel(s.AntiLoud, "ON", "OFF"), s.AntiLoudDB,
-			boolLabel(s.AntiLink, "ON", "OFF"),
+			boolLabel(s.AntiLink, "ON", "OFF"), s.AntiLinkMode, len(s.AntiLinkAllow), len(s.AntiLinkBlock),
+			boolLabel(s.AntiWord, "ON", "OFF"), s.AntiWordMode, len(s.AntiWordList), boolLabel(s.AntiWordPreset, "ON", "OFF"),
+			boolLabel(s.AntiStatus, "ON", "OFF"), s.AntiStatusMode,
 			boolLabel(s.AntiSpam, "ON", "OFF"), spamMessageLimit, floodWindowSeconds,
 			boolLabel(s.AntiStickerFlood, "ON", "OFF"), floodStickerLimit, floodWindowSeconds,
 			boolLabel(s.AntiRaid, "ON", "OFF"),
+			effectiveWarnLimit(s),
 		),
 	})
 }

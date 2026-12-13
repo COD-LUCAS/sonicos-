@@ -179,6 +179,48 @@ func TestBuildQualityOptionsAudioOnlyAndMissingHeight(t *testing.T) {
 	if noHeightOpts[0].Kind != "video" {
 		t.Fatalf("expected first option to be video, got %+v", noHeightOpts[0])
 	}
+
+	// Portrait Instagram Reels (9:16 -> 720x1280, 1080x1920) and tall/high-res videos
+	// with Height > 1080 must still expose video download choices instead of audio-only.
+	portraitReelMeta := &ytdlpMeta{
+		Title: "Video by tlouphotographer",
+		Formats: []ytdlpFormat{
+			{FormatID: "dash-a", Ext: "m4a", VCodec: "none", ACodec: "mp4a.40.2"},
+			{FormatID: "dash-720", Ext: "mp4", VCodec: "avc1", ACodec: "none", Width: 720, Height: 1280},
+			{FormatID: "dash-1080", Ext: "mp4", VCodec: "avc1", ACodec: "none", Width: 1080, Height: 1920},
+		},
+	}
+	reelOpts := buildQualityOptions(portraitReelMeta, maxFileSize)
+	if len(reelOpts) != 4 {
+		t.Fatalf("expected 4 options (1080p, 720p + 2 audio) for vertical IG reel, got %d: %+v", len(reelOpts), reelOpts)
+	}
+	if !strings.Contains(reelOpts[0].Label, "1080p") || !strings.Contains(reelOpts[1].Label, "720p") {
+		t.Fatalf("expected 1080p and 720p options for vertical IG reel, got %+v", reelOpts)
+	}
+
+	// Tall / 4K video where Width is omitted and Height > 1080 must hit Best (HD+).
+	tallOnlyMeta := &ytdlpMeta{
+		Title: "Tall Reel Without Width",
+		Formats: []ytdlpFormat{
+			{FormatID: "0", Ext: "mp4", VCodec: "avc1", ACodec: "mp4a", Height: 1920},
+		},
+	}
+	tallOpts := buildQualityOptions(tallOnlyMeta, maxFileSize)
+	if len(tallOpts) != 3 || tallOpts[0].Kind != "video" || !strings.Contains(tallOpts[0].Label, "HD+") {
+		t.Fatalf("expected Best (HD+) video + 2 audio options when Height=1920, got %+v", tallOpts)
+	}
+
+	// Single-stream extractor metadata with Formats omitted must still include video option.
+	topLevelMeta := &ytdlpMeta{
+		Title:  "Direct Clip",
+		Ext:    "mp4",
+		Width:  1080,
+		Height: 1350,
+	}
+	topOpts := buildQualityOptions(topLevelMeta, maxFileSize)
+	if len(topOpts) != 3 || topOpts[0].Kind != "video" || !strings.Contains(topOpts[0].Label, "1080p") {
+		t.Fatalf("expected 1080p video + 2 audio options for top-level metadata, got %+v", topOpts)
+	}
 }
 
 func TestPollSessionStoreMatchingPermissionsAndExpiry(t *testing.T) {

@@ -180,13 +180,61 @@ func (s *SQLStore) initSchema(ctx context.Context) error {
 			text TEXT NOT NULL,
 			fire_at BIGINT NOT NULL,
 			interval_sec BIGINT NOT NULL DEFAULT 0,
-			created_at BIGINT NOT NULL
+			created_at BIGINT NOT NULL,
+			media_scope_key TEXT NOT NULL DEFAULT '',
+			media_kind TEXT NOT NULL DEFAULT ''
 		)`,
 		`CREATE INDEX IF NOT EXISTS idx_sonicos_reminders_due ON sonicos_reminders (fire_at)`,
+		`CREATE TABLE IF NOT EXISTS sonicos_bot_settings (
+			key TEXT PRIMARY KEY,
+			value TEXT NOT NULL,
+			updated_at BIGINT NOT NULL
+		)`,
 	}
 	for _, stmt := range stmts {
 		if _, err := s.db.ExecContext(ctx, stmt); err != nil {
 			return fmt.Errorf("create moderation schema: %w", err)
+		}
+	}
+	if err := s.ensureReminderMediaColumns(ctx); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (s *SQLStore) ensureReminderMediaColumns(ctx context.Context) error {
+	if s.isPostgres {
+		for _, stmt := range []string{
+			`ALTER TABLE sonicos_reminders ADD COLUMN IF NOT EXISTS media_scope_key TEXT NOT NULL DEFAULT ''`,
+			`ALTER TABLE sonicos_reminders ADD COLUMN IF NOT EXISTS media_kind TEXT NOT NULL DEFAULT ''`,
+		} {
+			if _, err := s.db.ExecContext(ctx, stmt); err != nil {
+				return fmt.Errorf("alter reminders schema: %w", err)
+			}
+		}
+		return nil
+	}
+	rows, err := s.db.QueryContext(ctx, `PRAGMA table_info(sonicos_reminders)`)
+	if err != nil {
+		return fmt.Errorf("inspect reminders schema: %w", err)
+	}
+	cols := map[string]bool{}
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notnull int
+		var dflt sql.NullString
+		var pk int
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err == nil {
+			cols[strings.ToLower(name)] = true
+		}
+	}
+	rows.Close()
+	for _, col := range []string{"media_scope_key", "media_kind"} {
+		if !cols[col] {
+			if _, err := s.db.ExecContext(ctx, fmt.Sprintf(`ALTER TABLE sonicos_reminders ADD COLUMN %s TEXT NOT NULL DEFAULT ''`, col)); err != nil {
+				return fmt.Errorf("add reminder column %s: %w", col, err)
+			}
 		}
 	}
 	return nil
@@ -536,7 +584,13 @@ func (s *SQLStore) GetShields(ctx context.Context, groupJID string) (command.Gro
 	}
 	s.cacheMu.RUnlock()
 
-	shields := command.GroupShields{AntiLoudDB: defaultAntiLoudDB}
+	shields := command.GroupShields{
+		AntiLoudDB:     defaultAntiLoudDB,
+		AntiLinkMode:   "warn",
+		AntiWordMode:   "warn",
+		AntiStatusMode: "delete",
+		WarnLimit:      3,
+	}
 	rows, err := s.db.QueryContext(ctx, s.rebind(`
 		SELECT field, value FROM sonicos_group_shields WHERE group_jid = ?
 	`), groupJID)
@@ -557,11 +611,59 @@ func (s *SQLStore) GetShields(ctx context.Context, groupJID string) (command.Gro
 		return shields, fmt.Errorf("iterate group shields: %w", err)
 	}
 
-	shields.AntiLoud = vals["anti_loud"] == "1" || strings.EqualFold(vals["anti_loud"], "true")
-	shields.AntiLink = vals["anti_link"] == "1" || strings.EqualFold(vals["anti_link"], "true")
-	shields.AntiSpam = vals["anti_spam"] == "1" || strings.EqualFold(vals["anti_spam"], "true")
-	shields.AntiStickerFlood = vals["anti_sticker_flood"] == "1" || strings.EqualFold(vals["anti_sticker_flood"], "true")
-	shields.AntiRaid = vals["anti_raid"] == "1" || strings.EqualFold(vals["anti_raid"], "true")
+	parseBoolVal := func(v string) bool {
+		return v == "1" || strings.EqualFold(v, "true")
+	}
+	parseCSVList := func(raw string) []string {
+		if strings.TrimSpace(raw) == "" {
+			return nil
+		}
+		var out []string
+		seen := make(map[string]struct{})
+		for _, part := range strings.Split(raw, ",") {
+			item := strings.ToLower(strings.TrimSpace(part))
+			if item == "" {
+				continue
+			}
+			if _, ok := seen[item]; ok {
+				continue
+			}
+			seen[item] = struct{}{}
+			out = append(out, item)
+		}
+		return out
+	}
+
+	shields.AntiLoud = parseBoolVal(vals["anti_loud"])
+	shields.AntiLink = parseBoolVal(vals["anti_link"])
+	if m := strings.ToLower(strings.TrimSpace(vals["anti_link_mode"])); m == "warn" || m == "delete" || m == "kick" {
+		shields.AntiLinkMode = m
+	}
+	shields.AntiLinkAllow = parseCSVList(vals["anti_link_allow"])
+	shields.AntiLinkBlock = parseCSVList(vals["anti_link_block"])
+
+	shields.AntiWord = parseBoolVal(vals["anti_word"])
+	if m := strings.ToLower(strings.TrimSpace(vals["anti_word_mode"])); m == "warn" || m == "delete" || m == "kick" {
+		shields.AntiWordMode = m
+	}
+	shields.AntiWordPreset = parseBoolVal(vals["anti_word_preset"])
+	shields.AntiWordList = parseCSVList(vals["anti_word_list"])
+
+	shields.AntiStatus = parseBoolVal(vals["anti_status"])
+	if m := strings.ToLower(strings.TrimSpace(vals["anti_status_mode"])); m == "delete" || m == "warn" || m == "kick" {
+		shields.AntiStatusMode = m
+	}
+	if rawLimit := strings.TrimSpace(vals["warn_limit"]); rawLimit != "" {
+		if n, err := strconv.Atoi(rawLimit); err == nil && n >= 1 && n <= 20 {
+			shields.WarnLimit = n
+		}
+	}
+
+	shields.AntiSpam = parseBoolVal(vals["anti_spam"])
+	shields.AntiStickerFlood = parseBoolVal(vals["anti_sticker_flood"])
+	shields.AntiRaid = parseBoolVal(vals["anti_raid"])
+	shields.AutoDL = parseBoolVal(vals["auto_dl"])
+	shields.AIChatEnabled = parseBoolVal(vals["ai_chat_enabled"])
 	if rawDB := strings.TrimSpace(vals["anti_loud_db"]); rawDB != "" {
 		if parsed, err := strconv.ParseFloat(rawDB, 64); err == nil {
 			shields.AntiLoudDB = parsed
@@ -631,14 +733,17 @@ func (s *SQLStore) SaveStage(ctx context.Context, scopeKey string, media command
 	if len(media.Data) > maxStagedMediaSize {
 		return fmt.Errorf("staged media exceeds %d MiB limit", maxStagedMediaSize>>20)
 	}
-	if ttlSec <= 0 {
+	var expiresAt int64
+	if ttlSec == 0 {
 		ttlSec = 600
+	}
+	if ttlSec > 0 {
+		expiresAt = time.Now().Add(time.Duration(ttlSec) * time.Second).Unix()
 	}
 	raw, err := json.Marshal(media)
 	if err != nil {
 		return fmt.Errorf("marshal staged media: %w", err)
 	}
-	expiresAt := time.Now().Add(time.Duration(ttlSec) * time.Second).Unix()
 	if _, err := s.db.ExecContext(ctx, s.rebind(`
 		INSERT INTO sonicos_staged_media (scope_key, payload, expires_at)
 		VALUES (?, ?, ?)
@@ -1085,17 +1190,47 @@ func (s *SQLStore) GetTopActivity(ctx context.Context, groupJID string, limit in
 	return entries, totalMsgs, totalStickers, nil
 }
 
+func (s *SQLStore) GetInactiveActivity(ctx context.Context, groupJID string, olderThanUnix int64, limit int) ([]command.ActivityEntry, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	rows, err := s.db.QueryContext(ctx, s.rebind(`
+		SELECT user_jid, display_name, messages, stickers, last_seen
+		FROM sonicos_group_activity
+		WHERE group_jid = ? AND last_seen < ?
+		ORDER BY last_seen ASC
+		LIMIT ?
+	`), groupJID, olderThanUnix, limit)
+	if err != nil {
+		return nil, fmt.Errorf("query inactive activity: %w", err)
+	}
+	defer rows.Close()
+
+	var entries []command.ActivityEntry
+	for rows.Next() {
+		var e command.ActivityEntry
+		if err := rows.Scan(&e.UserJID, &e.DisplayName, &e.Messages, &e.Stickers, &e.LastSeen); err != nil {
+			return nil, fmt.Errorf("scan inactive activity entry: %w", err)
+		}
+		entries = append(entries, e)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate inactive activity entries: %w", err)
+	}
+	return entries, nil
+}
+
 func (s *SQLStore) AddReminder(ctx context.Context, r command.Reminder) error {
-	if strings.TrimSpace(r.ID) == "" || strings.TrimSpace(r.ChatJID) == "" || strings.TrimSpace(r.Text) == "" {
-		return errors.New("reminder id, chat, and text are required")
+	if strings.TrimSpace(r.ID) == "" || strings.TrimSpace(r.ChatJID) == "" || (strings.TrimSpace(r.Text) == "" && strings.TrimSpace(r.MediaScopeKey) == "") {
+		return errors.New("reminder id, chat, and text or media are required")
 	}
 	if r.CreatedAt == 0 {
 		r.CreatedAt = time.Now().Unix()
 	}
 	if _, err := s.db.ExecContext(ctx, s.rebind(`
-		INSERT INTO sonicos_reminders (id, chat_jid, creator_jid, text, fire_at, interval_sec, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?)
-	`), r.ID, r.ChatJID, r.CreatorJID, r.Text, r.FireAt, r.IntervalSec, r.CreatedAt); err != nil {
+		INSERT INTO sonicos_reminders (id, chat_jid, creator_jid, text, fire_at, interval_sec, created_at, media_scope_key, media_kind)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`), r.ID, r.ChatJID, r.CreatorJID, r.Text, r.FireAt, r.IntervalSec, r.CreatedAt, r.MediaScopeKey, string(r.MediaKind)); err != nil {
 		return fmt.Errorf("add reminder: %w", err)
 	}
 	return nil
@@ -1103,7 +1238,7 @@ func (s *SQLStore) AddReminder(ctx context.Context, r command.Reminder) error {
 
 func (s *SQLStore) ListReminders(ctx context.Context, chatJID string) ([]command.Reminder, error) {
 	rows, err := s.db.QueryContext(ctx, s.rebind(`
-		SELECT id, chat_jid, creator_jid, text, fire_at, interval_sec, created_at
+		SELECT id, chat_jid, creator_jid, text, fire_at, interval_sec, created_at, media_scope_key, media_kind
 		FROM sonicos_reminders
 		WHERE chat_jid = ?
 		ORDER BY fire_at ASC
@@ -1116,9 +1251,11 @@ func (s *SQLStore) ListReminders(ctx context.Context, chatJID string) ([]command
 	var out []command.Reminder
 	for rows.Next() {
 		var r command.Reminder
-		if err := rows.Scan(&r.ID, &r.ChatJID, &r.CreatorJID, &r.Text, &r.FireAt, &r.IntervalSec, &r.CreatedAt); err != nil {
+		var kind string
+		if err := rows.Scan(&r.ID, &r.ChatJID, &r.CreatorJID, &r.Text, &r.FireAt, &r.IntervalSec, &r.CreatedAt, &r.MediaScopeKey, &kind); err != nil {
 			return nil, fmt.Errorf("scan reminder: %w", err)
 		}
+		r.MediaKind = command.MediaKind(kind)
 		out = append(out, r)
 	}
 	if err := rows.Err(); err != nil {
@@ -1132,38 +1269,36 @@ func (s *SQLStore) DeleteReminder(ctx context.Context, chatJID, idPrefix string)
 	if prefix == "" {
 		return false, nil
 	}
-	res, err := s.db.ExecContext(ctx, s.rebind(`
-		DELETE FROM sonicos_reminders WHERE chat_jid = ? AND LOWER(id) = ?
-	`), chatJID, prefix)
-	if err != nil {
-		return false, fmt.Errorf("delete reminder: %w", err)
-	}
-	if n, _ := res.RowsAffected(); n > 0 {
-		return true, nil
-	}
 	list, err := s.ListReminders(ctx, chatJID)
 	if err != nil {
 		return false, err
 	}
-	var matchedID string
-	for _, r := range list {
-		if strings.HasPrefix(strings.ToLower(r.ID), prefix) {
-			if matchedID != "" {
+	var matched *command.Reminder
+	for i := range list {
+		if strings.ToLower(list[i].ID) == prefix {
+			matched = &list[i]
+			break
+		}
+		if strings.HasPrefix(strings.ToLower(list[i].ID), prefix) {
+			if matched != nil {
 				return false, fmt.Errorf("multiple reminders match prefix %q", idPrefix)
 			}
-			matchedID = r.ID
+			matched = &list[i]
 		}
 	}
-	if matchedID == "" {
+	if matched == nil {
 		return false, nil
 	}
-	res2, err := s.db.ExecContext(ctx, s.rebind(`
+	res, err := s.db.ExecContext(ctx, s.rebind(`
 		DELETE FROM sonicos_reminders WHERE chat_jid = ? AND id = ?
-	`), chatJID, matchedID)
+	`), chatJID, matched.ID)
 	if err != nil {
-		return false, fmt.Errorf("delete reminder by prefix: %w", err)
+		return false, fmt.Errorf("delete reminder: %w", err)
 	}
-	n, _ := res2.RowsAffected()
+	n, _ := res.RowsAffected()
+	if n > 0 && matched.MediaScopeKey != "" {
+		_ = s.ClearStage(ctx, matched.MediaScopeKey)
+	}
 	return n > 0, nil
 }
 
@@ -1172,7 +1307,7 @@ func (s *SQLStore) PopDueReminders(ctx context.Context, nowUnix int64, limit int
 		limit = 20
 	}
 	rows, err := s.db.QueryContext(ctx, s.rebind(`
-		SELECT id, chat_jid, creator_jid, text, fire_at, interval_sec, created_at
+		SELECT id, chat_jid, creator_jid, text, fire_at, interval_sec, created_at, media_scope_key, media_kind
 		FROM sonicos_reminders
 		WHERE fire_at <= ?
 		ORDER BY fire_at ASC
@@ -1184,10 +1319,12 @@ func (s *SQLStore) PopDueReminders(ctx context.Context, nowUnix int64, limit int
 	var candidates []command.Reminder
 	for rows.Next() {
 		var r command.Reminder
-		if err := rows.Scan(&r.ID, &r.ChatJID, &r.CreatorJID, &r.Text, &r.FireAt, &r.IntervalSec, &r.CreatedAt); err != nil {
+		var kind string
+		if err := rows.Scan(&r.ID, &r.ChatJID, &r.CreatorJID, &r.Text, &r.FireAt, &r.IntervalSec, &r.CreatedAt, &r.MediaScopeKey, &kind); err != nil {
 			rows.Close()
 			return nil, fmt.Errorf("scan due reminder: %w", err)
 		}
+		r.MediaKind = command.MediaKind(kind)
 		candidates = append(candidates, r)
 	}
 	if err := rows.Err(); err != nil {
@@ -1226,4 +1363,65 @@ func (s *SQLStore) PopDueReminders(ctx context.Context, nowUnix int64, limit int
 		}
 	}
 	return popped, nil
+}
+
+func (s *SQLStore) GetBotSetting(ctx context.Context, key string) (string, bool, error) {
+	key = strings.TrimSpace(key)
+	if key == "" {
+		return "", false, nil
+	}
+	var value string
+	err := s.db.QueryRowContext(ctx, s.rebind(`
+		SELECT value FROM sonicos_bot_settings WHERE key = ?
+	`), key).Scan(&value)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, fmt.Errorf("get bot setting %q: %w", key, err)
+	}
+	return value, true, nil
+}
+
+func (s *SQLStore) SetBotSetting(ctx context.Context, key, value string) error {
+	key = strings.TrimSpace(key)
+	if key == "" {
+		return errors.New("bot setting key is required")
+	}
+	now := time.Now().Unix()
+	if _, err := s.db.ExecContext(ctx, s.rebind(`
+		INSERT INTO sonicos_bot_settings (key, value, updated_at)
+		VALUES (?, ?, ?)
+		ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+	`), key, value, now); err != nil {
+		return fmt.Errorf("set bot setting %q: %w", key, err)
+	}
+	return nil
+}
+
+func (s *SQLStore) ListDisabledChats(ctx context.Context) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT group_jid FROM sonicos_group_shields
+		WHERE field = 'bot_enabled' AND (value = '0' OR LOWER(value) = 'false')
+		ORDER BY group_jid ASC
+	`)
+	if err != nil {
+		return nil, fmt.Errorf("list disabled chats: %w", err)
+	}
+	defer rows.Close()
+
+	var chats []string
+	for rows.Next() {
+		var jid string
+		if err := rows.Scan(&jid); err != nil {
+			return nil, fmt.Errorf("scan disabled chat: %w", err)
+		}
+		if trimmed := strings.TrimSpace(jid); trimmed != "" {
+			chats = append(chats, trimmed)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate disabled chats: %w", err)
+	}
+	return chats, nil
 }

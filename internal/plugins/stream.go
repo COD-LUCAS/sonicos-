@@ -66,7 +66,11 @@ func streamAudio(ctx context.Context, msg command.Message, args []string, reply 
 		}
 	case len(args) > 0:
 		textMode = true
-		data, err := streaming.TextToSpeech(ctx, strings.Join(args, " "))
+		parsed := parseTTSInput(args, msg.QuotedText)
+		if strings.TrimSpace(parsed.Text) == "" {
+			return reply(ctx, command.Reply{Text: "Provide text to speak or quote an audio/video message to stream."})
+		}
+		data, err := streaming.TextToSpeechWithOptions(ctx, parsed.Text, parsed.Voice, parsed.Mood, parsed.Provider)
 		if err != nil {
 			slog.Error("tts failed", "chat", msg.Chat, "error", err)
 			return reply(ctx, command.Reply{Text: "Couldn't generate speech from that text."})

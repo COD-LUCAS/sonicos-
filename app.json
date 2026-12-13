@@ -21,6 +21,15 @@
       "description": "Prefix used to invoke commands.",
       "value": "!"
     },
+    "BOT_MODE": {
+      "description": "Bot access mode: public (everyone) or private (bot account, owners, and sudo numbers only).",
+      "value": "public",
+      "required": false
+    },
+    "BOT_SUDO": {
+      "description": "Optional comma-separated sudo phone numbers or JIDs allowed in private mode.",
+      "required": false
+    },
     "WORKERS": {
       "description": "Concurrent command workers.",
       "value": "8"

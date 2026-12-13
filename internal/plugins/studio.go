@@ -2,12 +2,14 @@ package plugins
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
 
 	"github.com/SafwanGanz/Sonicos/internal/commands"
+	"github.com/SafwanGanz/Sonicos/internal/functions/media"
 	"github.com/SafwanGanz/Sonicos/internal/functions/sticker"
 )
 
@@ -63,6 +65,13 @@ func init() {
 			Category:    "Media & Stickers",
 			Description: "Sticker reaction library: !sreact add <emoji>, !sreact <emoji>, !sreact list, !sreact del <emoji>",
 			Handler:     stickerReactCmd,
+		},
+		{
+			Name:        "fx",
+			Aliases:     []string{"effect", "filter", "img2pdf"},
+			Category:    "Media & Stickers",
+			Description: "Media FX & tools: bass, slow, fast, trim, circle, gif, compress, rotate, flip, mix, pdf",
+			Handler:     mediaFXCmd,
 		},
 	} {
 		command.Register(cmd)
@@ -501,4 +510,232 @@ func mediaToReactionSticker(ctx context.Context, media command.Attachment, emoji
 	}
 	st.Emojis = emojis
 	return st, nil
+}
+
+func mediaFXCmd(ctx context.Context, msg command.Message, args []string, reply command.ReplyFunc) error {
+	p := botPrefix()
+	if len(args) == 0 {
+		return reply(ctx, command.Reply{
+			Text: fmt.Sprintf(
+				"🎛️ *Sonicos Media FX*\n"+
+					"Reply to media (image, audio, video, or sticker):\n"+
+					"• Audio: `%[1]sfx bass` · `%[1]sfx slow` · `%[1]sfx fast` · `%[1]sfx trim 5 15`\n"+
+					"• Visual: `%[1]sfx circle` · `%[1]sfx gif` · `%[1]sfx compress` · `%[1]sfx rotate 90` · `%[1]sfx flip h`\n"+
+					"• Multi-track: `%[1]sfx mix` _(stage audio + visual/audio across two replies)_\n"+
+					"• PDF: `%[1]sfx pdf` _(or `%[1]sfx pdf add` on multiple images then `%[1]sfx pdf build`)_",
+				p,
+			),
+		})
+	}
+
+	preset := strings.ToLower(strings.TrimSpace(args[0]))
+	rest := args[1:]
+
+	if preset == "pdf" {
+		return handleFXPDF(ctx, msg, rest, reply, p)
+	}
+	if preset == "mix" {
+		return handleFXMix(ctx, msg, rest, reply, p)
+	}
+
+	src := msg.MediaSource
+	if src == nil {
+		src = msg.QuotedMedia
+	}
+	if src == nil && (preset == "bass" || preset == "slow" || preset == "fast" || preset == "nightcore" || preset == "trim") {
+		src = msg.StickerAudioSource
+	}
+	if src == nil {
+		return reply(ctx, command.Reply{Text: fmt.Sprintf("Reply to an image, video, audio, or sticker with `%sfx %s`.", p, preset)})
+	}
+
+	att, err := src.Download(ctx)
+	if err != nil {
+		slog.Error("download fx media", "preset", preset, "error", err)
+		return reply(ctx, command.Reply{Text: "Couldn't download that media. Try again."})
+	}
+
+	if att.Kind == command.MediaSticker && preset == "circle" {
+		att = stickerToPNGAttachment(ctx, att)
+	}
+
+	res, err := media.ApplyFX(ctx, att.Data, string(att.Kind), preset, rest)
+	if err != nil {
+		return reply(ctx, command.Reply{Text: fmt.Sprintf("❌ %v", err)})
+	}
+	return sendFXResult(ctx, res, reply)
+}
+
+func handleFXPDF(ctx context.Context, msg command.Message, args []string, reply command.ReplyFunc, p string) error {
+	stageKey := stageKeyFor("fxpdf", msg)
+	action := ""
+	if len(args) > 0 {
+		action = strings.ToLower(strings.TrimSpace(args[0]))
+	}
+
+	if action == "clear" || action == "reset" {
+		if msg.ModerationStore != nil {
+			_ = msg.ModerationStore.ClearStage(ctx, stageKey)
+		}
+		return reply(ctx, command.Reply{Text: "Cleared queued PDF pages."})
+	}
+
+	var pages [][]byte
+	if msg.ModerationStore != nil {
+		if staged, ok, err := msg.ModerationStore.LoadStage(ctx, stageKey); err == nil && ok && len(staged.Data) > 0 {
+			_ = json.Unmarshal(staged.Data, &pages)
+		}
+	}
+
+	src := msg.MediaSource
+	if src == nil {
+		src = msg.QuotedMedia
+	}
+	if src != nil {
+		att, err := src.Download(ctx)
+		if err != nil {
+			return reply(ctx, command.Reply{Text: "Couldn't download that image."})
+		}
+		att = stickerToPNGAttachment(ctx, att)
+		imgData := att.Data
+		if att.Kind != command.MediaImage {
+			return reply(ctx, command.Reply{Text: "PDF conversion expects an image (or sticker)."})
+		}
+		pages = append(pages, imgData)
+	}
+
+	if action == "add" {
+		if src == nil || msg.ModerationStore == nil {
+			return reply(ctx, command.Reply{Text: fmt.Sprintf("Reply to an image with `%sfx pdf add` to queue pages.", p)})
+		}
+		if len(pages) > 20 {
+			return reply(ctx, command.Reply{Text: "Queued PDF limit reached (max 20 pages). Run `!fx pdf build` now."})
+		}
+		encoded, err := json.Marshal(pages)
+		if err != nil {
+			return reply(ctx, command.Reply{Text: "Couldn't stage PDF page."})
+		}
+		if err := msg.ModerationStore.SaveStage(ctx, stageKey, command.StagedMedia{
+			Kind:     command.MediaImage,
+			MIMEType: "application/json",
+			Data:     encoded,
+		}, stageTTLSeconds); err != nil {
+			return reply(ctx, command.Reply{Text: "Couldn't save staged PDF page (image batch too large)."})
+		}
+		return reply(ctx, command.Reply{
+			Text: fmt.Sprintf("📄 Added page *%d* to your PDF queue.\nSend more or reply `%sfx pdf build` to compile.", len(pages), p),
+		})
+	}
+
+	if len(pages) == 0 {
+		return reply(ctx, command.Reply{Text: fmt.Sprintf("Reply to an image with `%sfx pdf`, or stage multiple with `%sfx pdf add`.", p, p)})
+	}
+
+	pdfBytes, err := media.ImagesToPDF(pages)
+	if err != nil {
+		return reply(ctx, command.Reply{Text: fmt.Sprintf("❌ PDF build failed: %v", err)})
+	}
+	if msg.ModerationStore != nil {
+		_ = msg.ModerationStore.ClearStage(ctx, stageKey)
+	}
+	return reply(ctx, command.Reply{
+		Document: &command.DocumentReply{
+			Data:     pdfBytes,
+			MIMEType: "application/pdf",
+			FileName: "sonicos.pdf",
+			Title:    fmt.Sprintf("Sonicos PDF (%d page(s))", len(pages)),
+		},
+	})
+}
+
+func handleFXMix(ctx context.Context, msg command.Message, args []string, reply command.ReplyFunc, p string) error {
+	if msg.ModerationStore == nil {
+		return reply(ctx, command.Reply{Text: "Staging storage is unavailable right now."})
+	}
+	stageKey := stageKeyFor("fxmix", msg)
+	if len(args) > 0 && (strings.EqualFold(args[0], "clear") || strings.EqualFold(args[0], "reset")) {
+		_ = msg.ModerationStore.ClearStage(ctx, stageKey)
+		return reply(ctx, command.Reply{Text: "Cleared staged mix track."})
+	}
+	src := msg.MediaSource
+	if src == nil {
+		src = msg.QuotedMedia
+	}
+	if src == nil {
+		src = msg.StickerAudioSource
+	}
+	if src == nil {
+		return reply(ctx, command.Reply{Text: fmt.Sprintf("Step 1: Reply to an image/video/audio with `%sfx mix`.\nStep 2: Reply to the audio track (or second clip) with `%sfx mix`.", p, p)})
+	}
+	att, err := src.Download(ctx)
+	if err != nil {
+		return reply(ctx, command.Reply{Text: "Couldn't download that media."})
+	}
+	if att.Kind == command.MediaSticker {
+		att = stickerToPNGAttachment(ctx, att)
+	}
+
+	first, hasFirst, err := msg.ModerationStore.LoadStage(ctx, stageKey)
+	if err != nil || !hasFirst || len(first.Data) == 0 {
+		if saveErr := msg.ModerationStore.SaveStage(ctx, stageKey, command.StagedMedia{
+			Kind:     att.Kind,
+			MIMEType: att.MIMEType,
+			Data:     att.Data,
+		}, stageTTLSeconds); saveErr != nil {
+			return reply(ctx, command.Reply{Text: "Couldn't stage that media track right now."})
+		}
+		return reply(ctx, command.Reply{Text: fmt.Sprintf("✅ Staged *%s*. Now reply to the matching track with `%sfx mix`.", att.Kind, p)})
+	}
+
+	_ = msg.ModerationStore.ClearStage(ctx, stageKey)
+	res, err := media.MixTracks(ctx, first.Data, string(first.Kind), att.Data, string(att.Kind))
+	if err != nil {
+		return reply(ctx, command.Reply{Text: fmt.Sprintf("❌ %v", err)})
+	}
+	return sendFXResult(ctx, res, reply)
+}
+
+func stickerToPNGAttachment(ctx context.Context, att command.Attachment) command.Attachment {
+	if att.Kind != command.MediaSticker {
+		return att
+	}
+	if pngData, err := stickerConverter.StickerToPNG(ctx, att.Data); err == nil && len(pngData) > 0 {
+		att.Data = pngData
+		att.Kind = command.MediaImage
+		att.MIMEType = "image/png"
+	}
+	return att
+}
+
+func sendFXResult(ctx context.Context, res media.FXResult, reply command.ReplyFunc) error {
+	switch res.Kind {
+	case "audio":
+		return reply(ctx, command.Reply{
+			Audio: &command.AudioReply{
+				Data:     res.Data,
+				MIMEType: res.MIMEType,
+			},
+		})
+	case "video":
+		return reply(ctx, command.Reply{
+			Video: &command.VideoReply{
+				Data: res.Data,
+			},
+		})
+	case "image":
+		return reply(ctx, command.Reply{
+			Image: &command.ImageReply{
+				Data:     res.Data,
+				MIMEType: res.MIMEType,
+			},
+		})
+	default:
+		return reply(ctx, command.Reply{
+			Document: &command.DocumentReply{
+				Data:     res.Data,
+				MIMEType: res.MIMEType,
+				FileName: res.FileName,
+			},
+		})
+	}
 }

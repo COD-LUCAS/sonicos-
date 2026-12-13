@@ -23,14 +23,109 @@ type mediaSource struct {
 }
 
 func newMediaSource(client *whatsmeow.Client, evtMessage *waE2E.Message) command.MediaSource {
-	media, kind, mimeType := findMedia(evtMessage)
-	if media == nil && evtMessage != nil {
-		media, kind, mimeType = findMedia(quotedMessage(evtMessage))
+	if direct := newDirectMediaSource(client, evtMessage); direct != nil {
+		return direct
 	}
+	return newQuotedMediaSource(client, evtMessage)
+}
+
+func newDirectMediaSource(client *whatsmeow.Client, evtMessage *waE2E.Message) command.MediaSource {
+	media, kind, mimeType := findMedia(evtMessage)
 	if media == nil {
 		return nil
 	}
-	return &mediaSource{client: client, media: media, kind: kind, mimeType: mimeType}
+	norm, _ := normalizeDownloadableMedia(media)
+	return &mediaSource{client: client, media: norm, kind: kind, mimeType: mimeType}
+}
+
+func newDownloadableDirectMediaSource(client *whatsmeow.Client, evtMessage *waE2E.Message) command.MediaSource {
+	media, kind, mimeType := findMedia(evtMessage)
+	if media == nil {
+		return nil
+	}
+	norm, downloadable := normalizeDownloadableMedia(media)
+	if !downloadable {
+		return nil
+	}
+	return &mediaSource{client: client, media: norm, kind: kind, mimeType: mimeType}
+}
+
+func newQuotedMediaSource(client *whatsmeow.Client, evtMessage *waE2E.Message) command.MediaSource {
+	if evtMessage == nil {
+		return nil
+	}
+	media, kind, mimeType := findMedia(quotedMessage(evtMessage))
+	if media == nil {
+		return nil
+	}
+	norm, downloadable := normalizeDownloadableMedia(media)
+	if !downloadable {
+		// WhatsApp Desktop strips URL/DirectPath/MediaKey from quoted view-once stubs.
+		// Leave nil so hydrateQuotedViewOnce can supply the cached credentials cleanly.
+		return nil
+	}
+	return &mediaSource{client: client, media: norm, kind: kind, mimeType: mimeType}
+}
+
+type staticAttachmentSource struct {
+	att command.Attachment
+}
+
+func (s *staticAttachmentSource) Download(_ context.Context) (command.Attachment, error) {
+	return s.att, nil
+}
+
+func fillDownloadFields(directPath **string, urlPtr *string, mediaKey *[]byte, ctxInfo *waE2E.ContextInfo) {
+	dp := ""
+	if directPath != nil && *directPath != nil {
+		dp = strings.TrimSpace(**directPath)
+	}
+	if dp == "" && urlPtr != nil && *urlPtr != "" {
+		if u, err := url.Parse(strings.TrimSpace(*urlPtr)); err == nil && u.RequestURI() != "" {
+			p := u.RequestURI()
+			*directPath = &p
+		}
+	}
+	if mediaKey != nil && len(*mediaKey) == 0 && ctxInfo != nil {
+		if key := ctxInfo.GetMediaDomainInfo().GetE2EeMediaKey(); len(key) > 0 {
+			*mediaKey = append([]byte(nil), key...)
+		}
+	}
+}
+
+func normalizeDownloadableMedia(media whatsmeow.DownloadableMessage) (whatsmeow.DownloadableMessage, bool) {
+	if media == nil {
+		return nil, false
+	}
+	pm, ok := media.(proto.Message)
+	if !ok {
+		return media, hasDownloadableMedia(media)
+	}
+	cloned := proto.Clone(pm)
+	dl, ok := cloned.(whatsmeow.DownloadableMessage)
+	if !ok || dl == nil {
+		return media, hasDownloadableMedia(media)
+	}
+	switch m := dl.(type) {
+	case *waE2E.ImageMessage:
+		fillDownloadFields(&m.DirectPath, m.URL, &m.MediaKey, m.GetContextInfo())
+	case *waE2E.VideoMessage:
+		fillDownloadFields(&m.DirectPath, m.URL, &m.MediaKey, m.GetContextInfo())
+	case *waE2E.AudioMessage:
+		fillDownloadFields(&m.DirectPath, m.URL, &m.MediaKey, m.GetContextInfo())
+	case *waE2E.DocumentMessage:
+		fillDownloadFields(&m.DirectPath, m.URL, &m.MediaKey, m.GetContextInfo())
+	case *waE2E.StickerMessage:
+		fillDownloadFields(&m.DirectPath, m.URL, &m.MediaKey, m.GetContextInfo())
+	}
+	return dl, hasDownloadableMedia(dl)
+}
+
+func hasDownloadableMedia(media whatsmeow.DownloadableMessage) bool {
+	return media != nil &&
+		strings.TrimSpace(media.GetDirectPath()) != "" &&
+		len(media.GetMediaKey()) > 0 &&
+		len(media.GetFileEncSHA256()) > 0
 }
 
 func normalizeAudioForDownload(audio *waE2E.AudioMessage) *waE2E.AudioMessage {
@@ -41,16 +136,7 @@ func normalizeAudioForDownload(audio *waE2E.AudioMessage) *waE2E.AudioMessage {
 	if !ok || clone == nil {
 		return nil
 	}
-	if strings.TrimSpace(clone.GetDirectPath()) == "" && strings.TrimSpace(clone.GetURL()) != "" {
-		if u, err := url.Parse(strings.TrimSpace(clone.GetURL())); err == nil && u.RequestURI() != "" {
-			clone.DirectPath = proto.String(u.RequestURI())
-		}
-	}
-	if len(clone.GetMediaKey()) == 0 {
-		if key := clone.GetContextInfo().GetMediaDomainInfo().GetE2EeMediaKey(); len(key) > 0 {
-			clone.MediaKey = append([]byte(nil), key...)
-		}
-	}
+	fillDownloadFields(&clone.DirectPath, clone.URL, &clone.MediaKey, clone.GetContextInfo())
 	return clone
 }
 
@@ -113,6 +199,11 @@ func unwrapMessage(message *waE2E.Message, depth int) *waE2E.Message {
 		message.GetDocumentWithCaptionMessage().GetMessage(),
 		message.GetLottieStickerMessage().GetMessage(),
 		message.GetDeviceSentMessage().GetMessage(),
+		message.GetBotInvokeMessage().GetMessage(),
+		message.GetGroupStatusMessage().GetMessage(),
+		message.GetGroupStatusMessageV2().GetMessage(),
+		message.GetAssociatedChildMessage().GetMessage(),
+		message.GetEditedMessage().GetMessage(),
 	} {
 		if inner != nil {
 			return unwrapMessage(inner, depth+1)

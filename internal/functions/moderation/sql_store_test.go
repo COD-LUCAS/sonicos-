@@ -178,3 +178,126 @@ func TestSQLStoreActivityAndReminders(t *testing.T) {
 		t.Fatalf("expected 0 remaining reminders, got len=%d err=%v", len(remaining), err)
 	}
 }
+
+func TestSQLStoreBotSettingsAndDisabledChats(t *testing.T) {
+	ctx := context.Background()
+	store := openTestSQLStore(t)
+
+	if _, ok, err := store.GetBotSetting(ctx, "bot_mode"); err != nil || ok {
+		t.Fatalf("expected missing setting, got ok=%v err=%v", ok, err)
+	}
+	if err := store.SetBotSetting(ctx, "bot_mode", "private"); err != nil {
+		t.Fatalf("SetBotSetting bot_mode: %v", err)
+	}
+	if err := store.SetBotSetting(ctx, "sudo_numbers", `["15550001111","15550002222"]`); err != nil {
+		t.Fatalf("SetBotSetting sudo_numbers: %v", err)
+	}
+	if val, ok, err := store.GetBotSetting(ctx, "bot_mode"); err != nil || !ok || val != "private" {
+		t.Fatalf("unexpected bot_mode: val=%q ok=%v err=%v", val, ok, err)
+	}
+	if err := store.SetBotSetting(ctx, "bot_mode", "public"); err != nil {
+		t.Fatalf("SetBotSetting overwrite: %v", err)
+	}
+	if val, ok, err := store.GetBotSetting(ctx, "bot_mode"); err != nil || !ok || val != "public" {
+		t.Fatalf("unexpected overwritten bot_mode: val=%q ok=%v err=%v", val, ok, err)
+	}
+
+	groupJID := "1203630009@g.us"
+	dmJID := "15551234567@s.whatsapp.net"
+	if err := store.SetGroupConfigField(ctx, groupJID, "bot_enabled", "0"); err != nil {
+		t.Fatalf("disable group: %v", err)
+	}
+	if err := store.SetGroupConfigField(ctx, dmJID, "bot_enabled", "0"); err != nil {
+		t.Fatalf("disable dm: %v", err)
+	}
+	disabled, err := store.ListDisabledChats(ctx)
+	if err != nil {
+		t.Fatalf("ListDisabledChats: %v", err)
+	}
+	if !reflect.DeepEqual(disabled, []string{groupJID, dmJID}) {
+		t.Fatalf("unexpected disabled chats: %v", disabled)
+	}
+
+	if err := store.SetGroupConfigField(ctx, dmJID, "bot_enabled", "1"); err != nil {
+		t.Fatalf("re-enable dm: %v", err)
+	}
+	disabled, err = store.ListDisabledChats(ctx)
+	if err != nil {
+		t.Fatalf("ListDisabledChats after re-enable: %v", err)
+	}
+	if !reflect.DeepEqual(disabled, []string{groupJID}) {
+		t.Fatalf("expected only group remaining disabled, got: %v", disabled)
+	}
+}
+
+func TestSQLStoreExtendedShieldsInactiveAndMediaReminders(t *testing.T) {
+	ctx := context.Background()
+	store := openTestSQLStore(t)
+	groupJID := "1203630088@g.us"
+
+	for _, kv := range [][2]string{
+		{"anti_link", "1"},
+		{"anti_link_mode", "delete"},
+		{"anti_link_allow", "YouTube.com, github.com"},
+		{"anti_word", "1"},
+		{"anti_word_mode", "kick"},
+		{"anti_word_preset", "1"},
+		{"anti_word_list", "spamword, badword"},
+		{"anti_status", "1"},
+		{"anti_status_mode", "warn"},
+		{"warn_limit", "5"},
+		{"auto_dl", "1"},
+		{"ai_chat_enabled", "1"},
+	} {
+		if err := store.SetShield(ctx, groupJID, kv[0], kv[1]); err != nil {
+			t.Fatalf("SetShield(%s): %v", kv[0], err)
+		}
+	}
+
+	sh, err := store.GetShields(ctx, groupJID)
+	if err != nil {
+		t.Fatalf("GetShields: %v", err)
+	}
+	if !sh.AntiLink || sh.AntiLinkMode != "delete" || !reflect.DeepEqual(sh.AntiLinkAllow, []string{"youtube.com", "github.com"}) {
+		t.Fatalf("unexpected antilink shield: %+v", sh)
+	}
+	if !sh.AntiWord || sh.AntiWordMode != "kick" || !sh.AntiWordPreset || !reflect.DeepEqual(sh.AntiWordList, []string{"spamword", "badword"}) {
+		t.Fatalf("unexpected antiword shield: %+v", sh)
+	}
+	if !sh.AntiStatus || sh.AntiStatusMode != "warn" || sh.WarnLimit != 5 || !sh.AutoDL || !sh.AIChatEnabled {
+		t.Fatalf("unexpected remaining shields: %+v", sh)
+	}
+
+	// Inactive query + persistent stage cleanup on DeleteReminder.
+	if err := store.RecordActivity(ctx, groupJID, "111@s.whatsapp.net", "Alice", false); err != nil {
+		t.Fatalf("RecordActivity: %v", err)
+	}
+	if _, err := store.db.ExecContext(ctx, `UPDATE sonicos_group_activity SET last_seen = 100 WHERE user_jid = '111@s.whatsapp.net'`); err != nil {
+		t.Fatalf("backdate activity: %v", err)
+	}
+	inactive, err := store.GetInactiveActivity(ctx, groupJID, 1000, 10)
+	if err != nil || len(inactive) != 1 || inactive[0].UserJID != "111@s.whatsapp.net" {
+		t.Fatalf("unexpected inactive entries: %+v err=%v", inactive, err)
+	}
+
+	stageKey := "remind:med123"
+	if err := store.SaveStage(ctx, stageKey, command.StagedMedia{Kind: command.MediaImage, MIMEType: "image/jpeg", Data: []byte("img")}, -1); err != nil {
+		t.Fatalf("SaveStage persistent: %v", err)
+	}
+	if err := store.AddReminder(ctx, command.Reminder{
+		ID:            "med123",
+		ChatJID:       groupJID,
+		CreatorJID:    "111@s.whatsapp.net",
+		FireAt:        time.Now().Unix() + 300,
+		MediaScopeKey: stageKey,
+		MediaKind:     command.MediaImage,
+	}); err != nil {
+		t.Fatalf("AddReminder media: %v", err)
+	}
+	if ok, err := store.DeleteReminder(ctx, groupJID, "med1"); err != nil || !ok {
+		t.Fatalf("DeleteReminder media: ok=%v err=%v", ok, err)
+	}
+	if _, ok, err := store.LoadStage(ctx, stageKey); err != nil || ok {
+		t.Fatalf("expected reminder stage cleaned up on delete, got ok=%v err=%v", ok, err)
+	}
+}

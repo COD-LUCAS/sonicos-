@@ -9,6 +9,7 @@ import (
 
 	"github.com/SafwanGanz/Sonicos/internal/commands"
 	"github.com/SafwanGanz/Sonicos/internal/config"
+	"github.com/SafwanGanz/Sonicos/internal/owner"
 )
 
 // processStart is captured at package init and used as the process uptime baseline.
@@ -53,7 +54,7 @@ func ping(ctx context.Context, msg command.Message, _ []string, reply command.Re
 	var b strings.Builder
 	b.WriteString("*SONICOS // LIVE STATUS*\n")
 	b.WriteString(helpMenuRule + "\n\n")
-	fmt.Fprintf(&b, "> *Latency:* %dms  ·  *Uptime:* %s\n", latency.Milliseconds(), formatDurationShort(time.Since(processStart)))
+	fmt.Fprintf(&b, "> *Latency:* %dms  ·  *Uptime:* %s  ·  *Mode:* %s\n", latency.Milliseconds(), formatDurationShort(time.Since(processStart)), strings.ToUpper(owner.Mode()))
 	fmt.Fprintf(&b, "> *Host:* %s  ·  *OS:* %s/%s  ·  *DB:* %s\n", host, runtime.GOOS, runtime.GOARCH, dbDriver)
 	fmt.Fprintf(&b, "> *Memory:* %.1f MB / %.1f MB  ·  *CPU:* %d cores  ·  *Goroutines:* %d\n\n",
 		float64(m.HeapAlloc)/1e6, float64(m.Sys)/1e6, runtime.NumCPU(), runtime.NumGoroutine())

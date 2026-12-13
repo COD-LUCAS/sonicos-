@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"sync"
 
+	"github.com/SafwanGanz/Sonicos/internal/functions/ai"
 	"github.com/polymorfa/hypermeow/types"
 	"github.com/purpshell/meowcaller"
 )
@@ -164,12 +165,38 @@ func Stream(ctx context.Context, groupJID types.JID, targets []string, wavPath s
 // TextToSpeech generates speech from text via the edge-tts CLI and returns the
 // audio bytes (mp3). The voice defaults to a warm, youthful female voice and can
 // be overridden with EDGE_TTS_VOICE; the binary with EDGE_TTS_PATH.
+// TextToSpeech synthesizes speech for voice-call streaming using the shared AI/TTS router
+// with edge-tts as local fallback.
 func TextToSpeech(ctx context.Context, text string) ([]byte, error) {
+	return TextToSpeechWithOptions(ctx, text, os.Getenv("EDGE_TTS_VOICE"), "", "")
+}
+
+// TextToSpeechWithOptions synthesizes speech with optional voice, emotional mood, and provider override.
+func TextToSpeechWithOptions(ctx context.Context, text, voice, mood, provider string) ([]byte, error) {
+	res, err := ai.Default().SynthesizeTTS(ctx, ai.TTSRequest{
+		Text:     text,
+		Voice:    voice,
+		Mood:     mood,
+		Provider: provider,
+		EdgeFallback: func(fbCtx context.Context, fbText, fbVoice string) ([]byte, error) {
+			return edgeTTS(fbCtx, fbText, fbVoice)
+		},
+	})
+	if err != nil {
+		return nil, err
+	}
+	slog.Info("generated speech", "provider", res.Provider, "voice", res.Voice, "bytes", len(res.Audio), "text_len", len(text))
+	return res.Audio, nil
+}
+
+func edgeTTS(ctx context.Context, text, voice string) ([]byte, error) {
 	bin := os.Getenv("EDGE_TTS_PATH")
 	if bin == "" {
 		bin = "edge-tts"
 	}
-	voice := os.Getenv("EDGE_TTS_VOICE")
+	if voice == "" {
+		voice = os.Getenv("EDGE_TTS_VOICE")
+	}
 	if voice == "" {
 		voice = "en-US-EmmaNeural"
 	}
@@ -193,7 +220,6 @@ func TextToSpeech(ctx context.Context, text string) ([]byte, error) {
 	if len(data) == 0 {
 		return nil, fmt.Errorf("edge-tts produced no audio")
 	}
-	slog.Info("generated speech", "voice", voice, "bytes", len(data), "text_len", len(text))
 	return data, nil
 }
 

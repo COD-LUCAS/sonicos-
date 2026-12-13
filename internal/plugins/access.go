@@ -1,0 +1,714 @@
+package plugins
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"log/slog"
+	"sort"
+	"strings"
+
+	"github.com/SafwanGanz/Sonicos/internal/commands"
+	"github.com/SafwanGanz/Sonicos/internal/owner"
+)
+
+func init() {
+	for _, cmd := range []command.Command{
+		{
+			Name:        "mode",
+			Category:    "Control",
+			Description: "View or switch bot access mode: !mode [public|private]",
+			Permission:  string(command.PermSudo),
+			Handler:     modeCmd,
+		},
+		{
+			Name:        "private",
+			Category:    "Control",
+			Description: "Switch bot to private mode (bot account, owners, and sudo numbers only)",
+			Permission:  string(command.PermOwner),
+			Handler:     privateModeCmd,
+		},
+		{
+			Name:        "public",
+			Category:    "Control",
+			Description: "Switch bot to public mode (everyone can use commands)",
+			Permission:  string(command.PermOwner),
+			Handler:     publicModeCmd,
+		},
+		{
+			Name:        "sudo",
+			Category:    "Control",
+			Description: "Manage sudo numbers: !sudo [list|add|del] <number|@mention|reply>",
+			Permission:  string(command.PermSudo),
+			Handler:     sudoCmd,
+		},
+		{
+			Name:        "bot",
+			Category:    "Control",
+			Description: "Enable or disable the bot for this chat or a target DM/group: !bot <on|off|status|list> [number|jid]",
+			Permission:  string(command.PermSudo),
+			Handler:     botToggleCmd,
+		},
+		{
+			Name:        "getjid",
+			Aliases:     []string{"jids", "groupjids"},
+			Category:    "Control",
+			Description: "List all joined groups with names and JIDs (and current chat JID): !getjid [search]",
+			Permission:  string(command.PermSudo),
+			Handler:     getJIDCmd,
+		},
+		{
+			Name:        "toggle",
+			Aliases:     []string{"enablecmd", "disablecmd"},
+			Category:    "Group (Admins)",
+			Description: "Enable or disable a specific command in this group: !toggle <cmd> [on|off] | !toggle list",
+			Handler:     toggleCommandCmd,
+		},
+	} {
+		command.Register(cmd)
+	}
+}
+
+func modeCmd(ctx context.Context, msg command.Message, args []string, reply command.ReplyFunc) error {
+	if len(args) == 0 || strings.EqualFold(strings.TrimSpace(args[0]), "status") {
+		cur := strings.ToUpper(owner.Mode())
+		desc := "Everyone can use the bot."
+		if owner.IsPrivate() {
+			desc = "Only the bot account, owners, and sudo numbers can control the bot."
+		}
+		return reply(ctx, command.Reply{
+			Text: fmt.Sprintf(
+				"*BOT ACCESS MODE*\n%s\n\n> *Mode:* %s\n> *Info:* %s\n> *Owners:* %d  ·  *Sudo Numbers:* %d\n\n`■ SONICOS · CONTROL`",
+				helpMenuRule, cur, desc, len(owner.List()), len(owner.SudoList()),
+			),
+		})
+	}
+
+	targetMode, ok := owner.NormalizeMode(args[0])
+	if !ok {
+		return reply(ctx, command.Reply{
+			Text: fmt.Sprintf("Usage: `%smode [public|private]`", botPrefix()),
+		})
+	}
+	if !owner.IsController(msg.FromMe, msg.Sender, msg.SenderAlt) {
+		return reply(ctx, command.Reply{Text: "Only the bot owner can change the bot mode."})
+	}
+	return setBotMode(ctx, msg, targetMode, reply)
+}
+
+func privateModeCmd(ctx context.Context, msg command.Message, _ []string, reply command.ReplyFunc) error {
+	return setBotMode(ctx, msg, owner.ModePrivate, reply)
+}
+
+func publicModeCmd(ctx context.Context, msg command.Message, _ []string, reply command.ReplyFunc) error {
+	return setBotMode(ctx, msg, owner.ModePublic, reply)
+}
+
+func setBotMode(ctx context.Context, msg command.Message, targetMode string, reply command.ReplyFunc) error {
+	norm, ok := owner.NormalizeMode(targetMode)
+	if !ok {
+		return reply(ctx, command.Reply{Text: fmt.Sprintf("Usage: `%smode [public|private]`", botPrefix())})
+	}
+	if msg.ModerationStore != nil {
+		if err := msg.ModerationStore.SetBotSetting(ctx, "bot_mode", norm); err != nil {
+			slog.Error("persist bot mode", "mode", norm, "error", err)
+			return reply(ctx, command.Reply{Text: "Couldn't save bot mode setting right now."})
+		}
+	}
+	owner.SetMode(norm)
+	if norm == owner.ModePrivate {
+		return reply(ctx, command.Reply{
+			Text: fmt.Sprintf("🔒 Bot switched to *PRIVATE* mode.\nOnly the bot account, owners, and *%d* sudo number(s) can control the bot.", len(owner.SudoList())),
+		})
+	}
+	return reply(ctx, command.Reply{
+		Text: "🌐 Bot switched to *PUBLIC* mode.\nEveryone can use commands (unless disabled in a specific group or DM).",
+	})
+}
+
+func sudoCmd(ctx context.Context, msg command.Message, args []string, reply command.ReplyFunc) error {
+	action := "list"
+	if len(args) > 0 {
+		action = strings.ToLower(strings.TrimSpace(args[0]))
+	}
+
+	switch action {
+	case "list", "ls", "status":
+		return replySudoList(ctx, reply)
+	case "add":
+		if !owner.IsController(msg.FromMe, msg.Sender, msg.SenderAlt) {
+			return reply(ctx, command.Reply{Text: "Only the bot owner can add sudo numbers."})
+		}
+		targets := resolveSudoTargets(ctx, msg, args[1:])
+		if len(targets) == 0 {
+			return reply(ctx, command.Reply{
+				Text: fmt.Sprintf("Pass a phone number, @mention, or reply to someone: `%ssudo add <number>`", botPrefix()),
+			})
+		}
+		prev := owner.DynamicSudoList()
+		var added []string
+		var already []string
+		for _, t := range targets {
+			if ok, _ := owner.AddDynamicSudo(t); ok {
+				added = append(added, t)
+			} else {
+				already = append(already, t)
+			}
+		}
+		if len(added) > 0 && msg.ModerationStore != nil {
+			if err := persistDynamicSudos(ctx, msg.ModerationStore, owner.DynamicSudoList()); err != nil {
+				owner.SetDynamicSudo(prev)
+				slog.Error("persist sudo numbers", "error", err)
+				return reply(ctx, command.Reply{Text: "Couldn't save sudo list right now."})
+			}
+		}
+		var b strings.Builder
+		if len(added) > 0 {
+			fmt.Fprintf(&b, "✅ Added sudo number(s): `%s`", strings.Join(added, "`, `"))
+		}
+		if len(already) > 0 {
+			if b.Len() > 0 {
+				b.WriteByte('\n')
+			}
+			fmt.Fprintf(&b, "ℹ️ Already in sudo list: `%s`", strings.Join(already, "`, `"))
+		}
+		return reply(ctx, command.Reply{Text: b.String()})
+
+	case "del", "delete", "remove", "rm":
+		if !owner.IsController(msg.FromMe, msg.Sender, msg.SenderAlt) {
+			return reply(ctx, command.Reply{Text: "Only the bot owner can remove sudo numbers."})
+		}
+		targets := resolveSudoTargets(ctx, msg, args[1:])
+		if len(targets) == 0 {
+			return reply(ctx, command.Reply{
+				Text: fmt.Sprintf("Pass a phone number, @mention, or reply to someone: `%ssudo del <number>`", botPrefix()),
+			})
+		}
+		prev := owner.DynamicSudoList()
+		var removed []string
+		var envOnly []string
+		var missing []string
+		for _, t := range targets {
+			ok, isEnv, _ := owner.RemoveDynamicSudo(t)
+			switch {
+			case ok:
+				removed = append(removed, t)
+			case isEnv:
+				envOnly = append(envOnly, t)
+			default:
+				missing = append(missing, t)
+			}
+		}
+		if len(removed) > 0 && msg.ModerationStore != nil {
+			if err := persistDynamicSudos(ctx, msg.ModerationStore, owner.DynamicSudoList()); err != nil {
+				owner.SetDynamicSudo(prev)
+				slog.Error("persist sudo removal", "error", err)
+				return reply(ctx, command.Reply{Text: "Couldn't update sudo list right now."})
+			}
+		}
+		var b strings.Builder
+		if len(removed) > 0 {
+			fmt.Fprintf(&b, "🗑️ Removed sudo number(s): `%s`", strings.Join(removed, "`, `"))
+		}
+		if len(envOnly) > 0 {
+			if b.Len() > 0 {
+				b.WriteByte('\n')
+			}
+			fmt.Fprintf(&b, "⚠️ Configured via `BOT_SUDO` env var (remove there): `%s`", strings.Join(envOnly, "`, `"))
+		}
+		if len(missing) > 0 {
+			if b.Len() > 0 {
+				b.WriteByte('\n')
+			}
+			fmt.Fprintf(&b, "Not found in sudo list: `%s`", strings.Join(missing, "`, `"))
+		}
+		return reply(ctx, command.Reply{Text: b.String()})
+
+	default:
+		return reply(ctx, command.Reply{
+			Text: fmt.Sprintf("Usage: `%ssudo [list|add|del] <number|@mention|reply>`", botPrefix()),
+		})
+	}
+}
+
+func replySudoList(ctx context.Context, reply command.ReplyFunc) error {
+	owners := owner.List()
+	envSudos := owner.EnvSudoList()
+	dynSudos := owner.DynamicSudoList()
+
+	envSet := make(map[string]struct{}, len(envSudos))
+	for _, n := range envSudos {
+		envSet[n] = struct{}{}
+	}
+
+	var b strings.Builder
+	b.WriteString("*SUDO & OWNER ACCESS*\n")
+	b.WriteString(helpMenuRule + "\n\n")
+	fmt.Fprintf(&b, "> *Mode:* %s\n", strings.ToUpper(owner.Mode()))
+
+	b.WriteString("\n── *Owners (Full Control)* ──\n")
+	b.WriteString("> • Bot Account (`FromMe`)\n")
+	for _, o := range owners {
+		fmt.Fprintf(&b, "> • `%s`\n", o)
+	}
+
+	allSudos := owner.SudoList()
+	fmt.Fprintf(&b, "\n── *Sudo Numbers (%d)* ──\n", len(allSudos))
+	if len(allSudos) == 0 {
+		b.WriteString("> _None configured._\n")
+	} else {
+		for _, s := range allSudos {
+			tag := ""
+			if _, isEnv := envSet[s]; isEnv {
+				inDyn := false
+				for _, d := range dynSudos {
+					if d == s {
+						inDyn = true
+						break
+					}
+				}
+				if !inDyn {
+					tag = " _(env)_"
+				}
+			}
+			fmt.Fprintf(&b, "> • `%s`%s\n", s, tag)
+		}
+	}
+	fmt.Fprintf(&b, "\n_Run `%ssudo add <number>` or `%ssudo del <number>`_", botPrefix(), botPrefix())
+	return reply(ctx, command.Reply{Text: b.String()})
+}
+
+func persistDynamicSudos(ctx context.Context, store command.ModerationStore, list []string) error {
+	if list == nil {
+		list = []string{}
+	}
+	raw, err := json.Marshal(list)
+	if err != nil {
+		return err
+	}
+	return store.SetBotSetting(ctx, "sudo_numbers", string(raw))
+}
+
+// resolveSudoTargets extracts normalized phone numbers/IDs from mentions, quoted
+// sender, or text arguments, translating group @lid entries to phone numbers
+// when GroupService metadata has a matching PhoneNumber.
+func resolveSudoTargets(ctx context.Context, msg command.Message, args []string) []string {
+	rawTargets := resolveTargets(msg, args)
+	if len(rawTargets) == 0 {
+		return nil
+	}
+
+	var lidToPN map[string]string
+	if msg.Group && msg.GroupService != nil {
+		needLookup := false
+		for _, t := range rawTargets {
+			if strings.Contains(strings.ToLower(t), "@lid") {
+				needLookup = true
+				break
+			}
+		}
+		if needLookup {
+			if info, err := msg.GroupService.GetInfo(ctx, msg.Chat); err == nil {
+				lidToPN = make(map[string]string, len(info.Participants))
+				for _, p := range info.Participants {
+					if p.LID != "" && p.PhoneNumber != "" {
+						lidToPN[owner.Normalize(p.LID)] = owner.Normalize(p.PhoneNumber)
+					} else if p.LID != "" && p.JID != "" && !strings.Contains(strings.ToLower(p.JID), "@lid") {
+						lidToPN[owner.Normalize(p.LID)] = owner.Normalize(p.JID)
+					}
+				}
+			}
+		}
+	}
+
+	seen := make(map[string]struct{}, len(rawTargets))
+	out := make([]string, 0, len(rawTargets))
+	for _, t := range rawTargets {
+		norm := owner.Normalize(t)
+		if norm == "" {
+			continue
+		}
+		if strings.Contains(strings.ToLower(t), "@lid") && lidToPN != nil {
+			if pn, ok := lidToPN[norm]; ok && pn != "" {
+				norm = pn
+			}
+		}
+		if _, dup := seen[norm]; dup {
+			continue
+		}
+		seen[norm] = struct{}{}
+		out = append(out, norm)
+	}
+	return out
+}
+
+func botToggleCmd(ctx context.Context, msg command.Message, args []string, reply command.ReplyFunc) error {
+	if msg.ModerationStore == nil {
+		return reply(ctx, command.Reply{Text: "Bot configuration storage is unavailable right now."})
+	}
+
+	action := "status"
+	if len(args) > 0 {
+		action = strings.ToLower(strings.TrimSpace(args[0]))
+	}
+
+	switch action {
+	case "status":
+		enabled := true
+		for _, chatKey := range currentChatKeys(msg) {
+			if cfg, err := msg.ModerationStore.GetGroupConfig(ctx, chatKey); err == nil && !cfg.BotEnabled {
+				enabled = false
+				break
+			}
+		}
+		scope := "DM"
+		if msg.Group {
+			scope = "Group"
+		}
+		return reply(ctx, command.Reply{
+			Text: fmt.Sprintf(
+				"*BOT CHAT STATUS*\n%s\n\n> *Chat Type:* %s\n> *Bot Here:* %s\n> *Global Mode:* %s\n\n`■ SONICOS · CONTROL`",
+				helpMenuRule, scope, boolLabel(enabled, "ON", "OFF"), strings.ToUpper(owner.Mode()),
+			),
+		})
+
+	case "list", "disabled":
+		chats, err := msg.ModerationStore.ListDisabledChats(ctx)
+		if err != nil {
+			slog.Error("list disabled chats", "error", err)
+			return reply(ctx, command.Reply{Text: "Couldn't load disabled chats right now."})
+		}
+		if len(chats) == 0 {
+			return reply(ctx, command.Reply{Text: "The bot is currently enabled in all groups and DMs."})
+		}
+		var groups []string
+		var dms []string
+		for _, jid := range chats {
+			if strings.HasSuffix(strings.ToLower(jid), "@g.us") {
+				label := jid
+				if msg.GroupService != nil {
+					if info, err := msg.GroupService.GetInfo(ctx, jid); err == nil && strings.TrimSpace(info.Name) != "" {
+						label = fmt.Sprintf("%s (`%s`)", info.Name, jid)
+					}
+				}
+				groups = append(groups, "> • "+label)
+			} else {
+				dms = append(dms, fmt.Sprintf("> • `%s`", jid))
+			}
+		}
+		var b strings.Builder
+		fmt.Fprintf(&b, "*DISABLED CHATS (%d)*\n%s\n", len(chats), helpMenuRule)
+		if len(groups) > 0 {
+			fmt.Fprintf(&b, "\n── *Groups (%d)* ──\n%s\n", len(groups), strings.Join(groups, "\n"))
+		}
+		if len(dms) > 0 {
+			fmt.Fprintf(&b, "\n── *DMs (%d)* ──\n%s\n", len(dms), strings.Join(dms, "\n"))
+		}
+		fmt.Fprintf(&b, "\n_Run `%sbot on <number|jid>` to re-enable_", botPrefix())
+		return reply(ctx, command.Reply{Text: b.String()})
+
+	case "on", "enable":
+		if len(args) > 1 {
+			targets := resolveChatTargets(ctx, msg, args[1:])
+			if len(targets) == 0 {
+				return reply(ctx, command.Reply{Text: fmt.Sprintf("Usage: `%sbot on [number|group-jid]`", botPrefix())})
+			}
+			for _, target := range targets {
+				if err := msg.ModerationStore.SetGroupConfigField(ctx, target, "bot_enabled", "1"); err != nil {
+					slog.Error("enable target chat", "target", target, "error", err)
+					return reply(ctx, command.Reply{Text: "Couldn't re-enable that chat right now."})
+				}
+			}
+			return reply(ctx, command.Reply{
+				Text: fmt.Sprintf("🔊 Bot turned *ON* for `%s`.", strings.Join(targets, "`, `")),
+			})
+		}
+
+		for _, chatKey := range currentChatKeys(msg) {
+			if err := msg.ModerationStore.SetGroupConfigField(ctx, chatKey, "bot_enabled", "1"); err != nil {
+				slog.Error("enable current chat", "chat", chatKey, "error", err)
+				return reply(ctx, command.Reply{Text: "Couldn't turn the bot on here right now."})
+			}
+		}
+		return reply(ctx, command.Reply{Text: "🔊 Bot turned *ON* for this chat."})
+
+	case "off", "disable":
+		if len(args) > 1 {
+			targets := resolveChatTargets(ctx, msg, args[1:])
+			if len(targets) == 0 {
+				return reply(ctx, command.Reply{Text: fmt.Sprintf("Usage: `%sbot off [number|group-jid]`", botPrefix())})
+			}
+			for _, target := range targets {
+				if err := msg.ModerationStore.SetGroupConfigField(ctx, target, "bot_enabled", "0"); err != nil {
+					slog.Error("disable target chat", "target", target, "error", err)
+					return reply(ctx, command.Reply{Text: "Couldn't disable that chat right now."})
+				}
+			}
+			return reply(ctx, command.Reply{
+				Text: fmt.Sprintf("🔇 Bot turned *OFF* for `%s`.\nRun `%sbot on <target>` to re-enable.", strings.Join(targets, "`, `"), botPrefix()),
+			})
+		}
+
+		targetKey := canonicalChatKey(msg)
+		if targetKey == "" {
+			return reply(ctx, command.Reply{Text: "Could not determine the chat identifier."})
+		}
+		if err := msg.ModerationStore.SetGroupConfigField(ctx, targetKey, "bot_enabled", "0"); err != nil {
+			slog.Error("disable current chat", "chat", targetKey, "error", err)
+			return reply(ctx, command.Reply{Text: "Couldn't turn the bot off here right now."})
+		}
+		label := "DM"
+		if msg.Group {
+			label = "group"
+		}
+		return reply(ctx, command.Reply{
+			Text: fmt.Sprintf("🔇 Bot turned *OFF* for this %s.\nSend `%sbot on` here whenever you want to re-enable it.", label, botPrefix()),
+		})
+
+	default:
+		return reply(ctx, command.Reply{
+			Text: fmt.Sprintf("Usage: `%sbot <on|off|status|list> [number|group-jid]`", botPrefix()),
+		})
+	}
+}
+
+func currentChatKeys(msg command.Message) []string {
+	var keys []string
+	if c := strings.TrimSpace(msg.Chat); c != "" {
+		keys = append(keys, c)
+	}
+	if alt := strings.TrimSpace(msg.ChatAlt); alt != "" && alt != msg.Chat {
+		keys = append(keys, alt)
+	}
+	return keys
+}
+
+func canonicalChatKey(msg command.Message) string {
+	chat := strings.TrimSpace(msg.Chat)
+	alt := strings.TrimSpace(msg.ChatAlt)
+	if !msg.Group {
+		if strings.HasSuffix(strings.ToLower(chat), "@s.whatsapp.net") {
+			return chat
+		}
+		if strings.HasSuffix(strings.ToLower(alt), "@s.whatsapp.net") {
+			return alt
+		}
+		if alt != "" {
+			return alt
+		}
+	}
+	return chat
+}
+
+func resolveChatTargets(ctx context.Context, msg command.Message, args []string) []string {
+	var raw []string
+	for _, a := range args {
+		a = strings.TrimSpace(a)
+		if a == "" || strings.HasPrefix(a, "@") {
+			continue
+		}
+		raw = append(raw, a)
+	}
+	if len(raw) == 0 {
+		for _, num := range resolveSudoTargets(ctx, msg, nil) {
+			raw = append(raw, num)
+		}
+	}
+
+	seen := make(map[string]struct{}, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, item := range raw {
+		jid := NormalizeChatTarget(item)
+		if jid == "" {
+			continue
+		}
+		if _, dup := seen[jid]; dup {
+			continue
+		}
+		seen[jid] = struct{}{}
+		out = append(out, jid)
+	}
+	return out
+}
+
+// NormalizeChatTarget converts a phone number or JID into a canonical WhatsApp chat JID.
+func NormalizeChatTarget(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	if strings.Contains(raw, "@") {
+		if idx := strings.Index(raw, ":"); idx >= 0 {
+			if at := strings.Index(raw, "@"); at > idx {
+				raw = raw[:idx] + raw[at:]
+			}
+		}
+		return strings.ToLower(raw)
+	}
+	norm := owner.Normalize(raw)
+	if norm == "" {
+		return ""
+	}
+	return norm + "@s.whatsapp.net"
+}
+
+func getJIDCmd(ctx context.Context, msg command.Message, args []string, reply command.ReplyFunc) error {
+	currentJID := canonicalChatKey(msg)
+	if currentJID == "" {
+		currentJID = strings.TrimSpace(msg.Chat)
+	}
+
+	if msg.GroupService == nil {
+		return reply(ctx, command.Reply{
+			Text: fmt.Sprintf("*CHAT JID*\n%s\n\n> *This Chat:* `%s`\n\n_Group listing is unavailable right now._", helpMenuRule, currentJID),
+		})
+	}
+
+	groups, err := msg.GroupService.ListJoined(ctx)
+	if err != nil {
+		slog.Error("list joined groups for getjid", "error", err)
+		return reply(ctx, command.Reply{Text: "Couldn't load joined groups right now. Try again."})
+	}
+
+	disabledSet := make(map[string]struct{})
+	if msg.ModerationStore != nil {
+		if disabled, err := msg.ModerationStore.ListDisabledChats(ctx); err == nil {
+			for _, jid := range disabled {
+				disabledSet[strings.ToLower(strings.TrimSpace(jid))] = struct{}{}
+			}
+		}
+	}
+
+	sort.Slice(groups, func(i, j int) bool {
+		ni := strings.ToLower(strings.TrimSpace(groups[i].Name))
+		nj := strings.ToLower(strings.TrimSpace(groups[j].Name))
+		if ni != nj {
+			return ni < nj
+		}
+		return groups[i].JID < groups[j].JID
+	})
+
+	query := strings.ToLower(strings.TrimSpace(strings.Join(args, " ")))
+	filtered := make([]command.GroupInfo, 0, len(groups))
+	for _, g := range groups {
+		if query == "" ||
+			strings.Contains(strings.ToLower(g.Name), query) ||
+			strings.Contains(strings.ToLower(g.JID), query) {
+			filtered = append(filtered, g)
+		}
+	}
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "*JOINED GROUPS & JIDS (%d)*\n%s\n\n", len(filtered), helpMenuRule)
+	if currentJID != "" {
+		fmt.Fprintf(&b, "> *This Chat:* `%s`\n\n", currentJID)
+	}
+
+	if len(groups) == 0 {
+		b.WriteString("_The bot is not in any groups yet._")
+		return reply(ctx, command.Reply{Text: b.String()})
+	}
+	if len(filtered) == 0 {
+		fmt.Fprintf(&b, "_No joined groups matched %q._", strings.TrimSpace(strings.Join(args, " ")))
+		return reply(ctx, command.Reply{Text: b.String()})
+	}
+
+	for i, g := range filtered {
+		name := strings.TrimSpace(g.Name)
+		if name == "" {
+			name = "Unnamed Group"
+		}
+		badge := ""
+		if _, off := disabledSet[strings.ToLower(strings.TrimSpace(g.JID))]; off {
+			badge = " [OFF]"
+		}
+		fmt.Fprintf(&b, "%d. *%s* (%d members)%s\n   `%s`\n", i+1, name, len(g.Participants), badge, g.JID)
+	}
+	fmt.Fprintf(&b, "\n_Tip: `%sbot off <jid>` or `%sbot on <jid>` to toggle any group._", botPrefix(), botPrefix())
+	return reply(ctx, command.Reply{Text: b.String()})
+}
+
+func toggleCommandCmd(ctx context.Context, msg command.Message, args []string, reply command.ReplyFunc) error {
+	if _, ok, err := requireGroupAdmin(ctx, msg, reply, false); !ok || err != nil {
+		return err
+	}
+	if msg.ModerationStore == nil {
+		return reply(ctx, command.Reply{Text: "Command toggle storage is unavailable right now."})
+	}
+	p := botPrefix()
+	cfg, err := msg.ModerationStore.GetGroupConfig(ctx, msg.Chat)
+	if err != nil {
+		return reply(ctx, command.Reply{Text: "Couldn't load group command settings."})
+	}
+
+	if len(args) == 0 || strings.EqualFold(args[0], "list") || strings.EqualFold(args[0], "status") {
+		if len(cfg.DisabledCommands) == 0 {
+			return reply(ctx, command.Reply{
+				Text: fmt.Sprintf("All commands are currently *enabled* in this group.\nToggle one: `%stoggle <command> [on|off]`", p),
+			})
+		}
+		sorted := append([]string(nil), cfg.DisabledCommands...)
+		sort.Strings(sorted)
+		return reply(ctx, command.Reply{
+			Text: fmt.Sprintf("🚫 *Disabled Commands (%d):* `%s`\nRe-enable: `%stoggle <cmd> on`", len(sorted), strings.Join(sorted, "`, `"), p),
+		})
+	}
+
+	rawCmd := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(args[0]), p))
+	if p != "!" {
+		rawCmd = strings.TrimPrefix(rawCmd, "!")
+	}
+	resolved := rawCmd
+	if reg, regErr := command.Default(); regErr == nil {
+		if cmd, ok := reg.Lookup(rawCmd); ok {
+			resolved = cmd.Name
+		} else {
+			return reply(ctx, command.Reply{Text: fmt.Sprintf("Unknown command %q.", rawCmd)})
+		}
+	}
+
+	switch resolved {
+	case "bot", "toggle", "mode", "sudo", "private", "public":
+		return reply(ctx, command.Reply{Text: fmt.Sprintf("Command `%s%s` cannot be disabled so admins can't get locked out.", p, resolved)})
+	}
+
+	currentlyDisabled := false
+	for _, item := range cfg.DisabledCommands {
+		if strings.EqualFold(item, resolved) {
+			currentlyDisabled = true
+			break
+		}
+	}
+
+	enable := currentlyDisabled
+	if len(args) > 1 {
+		parsed, ok := parseOnOff(args[1])
+		if !ok {
+			return reply(ctx, command.Reply{Text: fmt.Sprintf("Usage: `%stoggle %s [on|off]`", p, resolved)})
+		}
+		enable = parsed
+	}
+
+	var updated []string
+	for _, item := range cfg.DisabledCommands {
+		if !strings.EqualFold(item, resolved) {
+			updated = append(updated, item)
+		}
+	}
+	if !enable {
+		updated = append(updated, resolved)
+	}
+	sort.Strings(updated)
+
+	rawJSON, err := json.Marshal(updated)
+	if err != nil {
+		return reply(ctx, command.Reply{Text: "Couldn't encode disabled commands."})
+	}
+	if err := msg.ModerationStore.SetGroupConfigField(ctx, msg.Chat, "disabled_commands", string(rawJSON)); err != nil {
+		return reply(ctx, command.Reply{Text: "Couldn't save disabled command setting."})
+	}
+	if enable {
+		return reply(ctx, command.Reply{Text: fmt.Sprintf("✅ Enabled command `%s%s` in this group.", p, resolved)})
+	}
+	return reply(ctx, command.Reply{Text: fmt.Sprintf("🚫 Disabled command `%s%s` in this group.", p, resolved)})
+}

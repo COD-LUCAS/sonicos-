@@ -1,18 +1,22 @@
 package whatsapp
 
 import (
+	"context"
 	"encoding/hex"
 	"strings"
+	"time"
 
 	"github.com/SafwanGanz/Sonicos/internal/commands"
 	"github.com/polymorfa/hypermeow"
 	"github.com/polymorfa/hypermeow/proto/waE2E"
+	"github.com/polymorfa/hypermeow/types"
 	"github.com/polymorfa/hypermeow/types/events"
 	"google.golang.org/protobuf/proto"
 )
 
 func ShouldIgnoreMessage(evt *events.Message) bool {
 	return evt == nil ||
+		evt.Info.Chat == types.StatusBroadcastJID ||
 		evt.Info.Chat.IsBroadcastList() ||
 		evt.SourceWebMsg != nil ||
 		evt.UnavailableRequestID != ""
@@ -25,7 +29,17 @@ func DecodeMessage(client *whatsmeow.Client, evt *events.Message) (command.Messa
 	text := extractText(evt.Message)
 	stickerInfo := extractStickerInfo(evt.Message)
 	ctxInfo := messageContextInfo(evt.Message)
+	isViewOnce := isViewOnceEvent(evt)
 	mediaSource := newMediaSource(client, evt.Message)
+	if isViewOnce {
+		if direct := newDownloadableDirectMediaSource(client, evt.Message); direct != nil {
+			mediaSource = direct
+		} else {
+			mediaSource = newQuotedMediaSource(client, evt.Message)
+		}
+	}
+	quotedMedia := newQuotedMediaSource(client, evt.Message)
+	isGroupStatus := evt.Info.IsGroupStatus || hasGroupStatusWrapper(evt.Message)
 	hasPollUpdate := unwrapMessage(evt.Message, 0).GetPollUpdateMessage() != nil
 	if text == "" && stickerInfo == nil && !evt.Info.IsGroup && mediaSource == nil && !hasPollUpdate {
 		return command.Message{}, false
@@ -41,10 +55,14 @@ func DecodeMessage(client *whatsmeow.Client, evt *events.Message) (command.Messa
 	if client != nil && client.Store != nil && client.Store.ID != nil && quotedSender != "" {
 		quotedFromMe = stripJIDUser(quotedSender) == client.Store.ID.User
 	}
+	botMentioned := isBotMentioned(client, mentioned)
+	senderAlt, chatAlt := resolveAltJIDs(client, evt)
 	return command.Message{
 		ID:                 string(evt.Info.ID),
-		Chat:               evt.Info.Chat.String(),
+		Chat:               evt.Info.Chat.ToNonAD().String(),
+		ChatAlt:            chatAlt,
 		Sender:             evt.Info.Sender.ToNonAD().String(),
+		SenderAlt:          senderAlt,
 		SenderName:         strings.TrimSpace(evt.Info.PushName),
 		FromMe:             evt.Info.IsFromMe,
 		Text:               text,
@@ -57,10 +75,108 @@ func DecodeMessage(client *whatsmeow.Client, evt *events.Message) (command.Messa
 		QuotedText:         extractText(quotedMessage(evt.Message)),
 		Sticker:            stickerInfo,
 		QuotedSticker:      extractStickerInfo(quotedMessage(evt.Message)),
+		IsViewOnce:         isViewOnce,
+		QuotedViewOnce:     hasViewOnceWrapper(quotedMessage(evt.Message)),
+		IsGroupStatus:      isGroupStatus,
+		BotMentioned:       botMentioned,
 		MediaSource:        mediaSource,
+		QuotedMedia:        quotedMedia,
 		StickerAudioSource: newStickerAudioSource(client, evt.Message),
 		GroupService:       newGroupService(client),
 	}, true
+}
+
+func isBotMentioned(client *whatsmeow.Client, mentioned []string) bool {
+	if len(mentioned) == 0 || client == nil || client.Store == nil {
+		return false
+	}
+	var selfUsers []string
+	if client.Store.ID != nil && client.Store.ID.User != "" {
+		selfUsers = append(selfUsers, stripJIDUser(client.Store.ID.User))
+	}
+	if !client.Store.LID.IsEmpty() && client.Store.LID.User != "" {
+		selfUsers = append(selfUsers, stripJIDUser(client.Store.LID.User))
+	}
+	if len(selfUsers) == 0 {
+		return false
+	}
+	for _, m := range mentioned {
+		mu := stripJIDUser(m)
+		for _, su := range selfUsers {
+			if mu == su {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isViewOnceEvent(evt *events.Message) bool {
+	return evt != nil && (evt.IsViewOnce || hasViewOnceWrapper(evt.Message) || hasViewOnceWrapper(evt.RawMessage))
+}
+
+func hasViewOnceWrapper(message *waE2E.Message) bool {
+	return hasViewOnceWrapperDepth(message, 0)
+}
+
+func hasViewOnceWrapperDepth(message *waE2E.Message, depth int) bool {
+	if message == nil || depth > 6 {
+		return false
+	}
+	if message.GetViewOnceMessage() != nil ||
+		message.GetViewOnceMessageV2() != nil ||
+		message.GetViewOnceMessageV2Extension() != nil {
+		return true
+	}
+	if message.GetImageMessage().GetViewOnce() ||
+		message.GetVideoMessage().GetViewOnce() ||
+		message.GetAudioMessage().GetViewOnce() ||
+		message.GetExtendedTextMessage().GetViewOnce() {
+		return true
+	}
+	for _, inner := range []*waE2E.Message{
+		message.GetEphemeralMessage().GetMessage(),
+		message.GetDeviceSentMessage().GetMessage(),
+		message.GetDocumentWithCaptionMessage().GetMessage(),
+		message.GetBotInvokeMessage().GetMessage(),
+		message.GetAssociatedChildMessage().GetMessage(),
+		message.GetGroupStatusMessageV2().GetMessage(),
+		message.GetEditedMessage().GetMessage(),
+	} {
+		if inner != nil && hasViewOnceWrapperDepth(inner, depth+1) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasGroupStatusWrapper(message *waE2E.Message) bool {
+	return hasGroupStatusWrapperDepth(message, 0)
+}
+
+func hasGroupStatusWrapperDepth(message *waE2E.Message, depth int) bool {
+	if message == nil || depth > 6 {
+		return false
+	}
+	if message.GetGroupStatusMessage() != nil ||
+		message.GetGroupStatusMessageV2() != nil ||
+		message.GetGroupStatusMentionMessage() != nil {
+		return true
+	}
+	if p := message.GetProtocolMessage(); p != nil && p.GetType() == waE2E.ProtocolMessage_STATUS_MENTION_MESSAGE {
+		return true
+	}
+	for _, inner := range []*waE2E.Message{
+		message.GetEphemeralMessage().GetMessage(),
+		message.GetViewOnceMessage().GetMessage(),
+		message.GetViewOnceMessageV2().GetMessage(),
+		message.GetDeviceSentMessage().GetMessage(),
+	} {
+		if inner != nil && hasGroupStatusWrapperDepth(inner, depth+1) {
+			return true
+		}
+	}
+	return false
 }
 
 func stripJIDUser(jid string) string {
@@ -72,6 +188,45 @@ func stripJIDUser(jid string) string {
 		jid = jid[:idx]
 	}
 	return jid
+}
+
+func resolveAltJIDs(client *whatsmeow.Client, evt *events.Message) (senderAlt string, chatAlt string) {
+	if evt == nil {
+		return "", ""
+	}
+	return resolveAltJIDsFromInfo(client, evt.Info)
+}
+
+func resolveAltJIDsFromInfo(client *whatsmeow.Client, info types.MessageInfo) (senderAlt string, chatAlt string) {
+	lookupPN := func(jid types.JID) string {
+		if jid.Server != types.HiddenUserServer || client == nil || client.Store == nil || client.Store.LIDs == nil {
+			return ""
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if pn, err := client.Store.LIDs.GetPNForLID(ctx, jid.ToNonAD()); err == nil && !pn.IsEmpty() {
+			return pn.ToNonAD().String()
+		}
+		return ""
+	}
+
+	if !info.SenderAlt.IsEmpty() {
+		senderAlt = info.SenderAlt.ToNonAD().String()
+	} else {
+		senderAlt = lookupPN(info.Sender)
+	}
+
+	if !info.IsGroup {
+		switch {
+		case info.IsFromMe && !info.RecipientAlt.IsEmpty():
+			chatAlt = info.RecipientAlt.ToNonAD().String()
+		case !info.IsFromMe && !info.SenderAlt.IsEmpty():
+			chatAlt = info.SenderAlt.ToNonAD().String()
+		default:
+			chatAlt = lookupPN(info.Chat)
+		}
+	}
+	return senderAlt, chatAlt
 }
 
 func EncodeQuotedReply(evt *events.Message, text string, mentions ...string) *waE2E.Message {

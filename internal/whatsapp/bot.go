@@ -14,10 +14,13 @@ import (
 	"github.com/SafwanGanz/Sonicos/internal/commands"
 	"github.com/SafwanGanz/Sonicos/internal/dispatcher"
 	"github.com/SafwanGanz/Sonicos/internal/functions/welcome"
+	"github.com/SafwanGanz/Sonicos/internal/owner"
 	"github.com/SafwanGanz/Sonicos/internal/queue"
 	"github.com/SafwanGanz/Sonicos/internal/workers"
 	"github.com/polymorfa/hypermeow"
 	"github.com/polymorfa/hypermeow/proto/waE2E"
+	"github.com/polymorfa/hypermeow/proto/waWa6"
+	"github.com/polymorfa/hypermeow/store"
 	"github.com/polymorfa/hypermeow/store/sqlstore"
 	"github.com/polymorfa/hypermeow/types"
 	"github.com/polymorfa/hypermeow/types/events"
@@ -39,12 +42,15 @@ type Bot struct {
 	moderation command.ModerationStore
 	groups     *groupService
 	audioCache *stickerAudioCache
+	voCache    *viewOnceCache
 	fastStore  *fastDeviceContainer
 	workers    int
 	queue      chan *events.Message
 	jobs       *queue.Queue
 	jobProc    *queue.Processor
 	logger     *slog.Logger
+	statusCh   chan *events.Message
+	privacySem chan struct{}
 
 	autoApproveRequests bool
 	blockedNumbers      []string
@@ -206,6 +212,20 @@ func (b *Bot) markOfflineSyncCompleted() {
 	b.syncMu.Unlock()
 }
 
+func (b *Bot) isMessageWithinLiveWindow(evt *events.Message) bool {
+	if evt == nil || evt.Info.Timestamp.IsZero() {
+		return true
+	}
+	b.syncMu.RLock()
+	acceptAfter := b.acceptAfter
+	b.syncMu.RUnlock()
+	if acceptAfter.IsZero() {
+		return true
+	}
+	earliestAccepted := acceptAfter.Truncate(time.Second).Add(-incomingSkewTolerance)
+	return !evt.Info.Timestamp.UTC().Before(earliestAccepted)
+}
+
 func (b *Bot) shouldIgnoreIncomingMessage(evt *events.Message) (string, bool) {
 	if ShouldIgnoreMessage(evt) {
 		return "ignored_event", true
@@ -322,6 +342,26 @@ func (b *Bot) warmGroupCache(ctx context.Context) {
 	}
 }
 
+func loginClientPayload(device *store.Device) *waWa6.ClientPayload {
+	if device == nil {
+		return nil
+	}
+	payload := device.GetClientPayload()
+	if payload == nil || device.ID == nil {
+		return payload
+	}
+	// Present logged-in companion sessions with Android UserAgent and no WebInfo
+	// so WhatsApp delivers view-once media payloads instead of withholding them
+	// as <unavailable type="view_once"/>. Registration (device.ID == nil) stays
+	// on the default WEB payload so QR and pairing-code linking remain accepted.
+	if payload.UserAgent == nil {
+		payload.UserAgent = &waWa6.ClientPayload_UserAgent{}
+	}
+	payload.UserAgent.Platform = waWa6.ClientPayload_UserAgent_ANDROID.Enum()
+	payload.WebInfo = nil
+	return payload
+}
+
 func NewBot(store *sqlstore.Container, processor *command.Processor, workers, queueSize int, logger *slog.Logger, autoApproveRequests bool, blockedNumbers []string) (*Bot, error) {
 	device, err := store.GetFirstDevice(context.Background())
 	if err != nil {
@@ -331,6 +371,9 @@ func NewBot(store *sqlstore.Container, processor *command.Processor, workers, qu
 	client := whatsmeow.NewClient(device, waLog.Stdout("whatsmeow", "INFO", false))
 	client.EnableAutoReconnect = true
 	client.InitialAutoReconnect = true
+	client.GetClientPayload = func() *waWa6.ClientPayload {
+		return loginClientPayload(device)
+	}
 
 	// Diagnostic: log every call-related event the client receives so we can see
 	// what a group voice chat actually emits.
@@ -360,8 +403,11 @@ func NewBot(store *sqlstore.Container, processor *command.Processor, workers, qu
 		sender:              dispatcher.New(sendFn, StripQuotedContext, dispatcher.DefaultFallbackTimeout),
 		groups:              newGroupServiceCache(client),
 		audioCache:          newStickerAudioCache(),
+		voCache:             newViewOnceCache(),
 		workers:             workers,
 		queue:               make(chan *events.Message, queueSize),
+		statusCh:            make(chan *events.Message, 64),
+		privacySem:          make(chan struct{}, 8),
 		logger:              logger,
 		autoApproveRequests: autoApproveRequests,
 		blockedNumbers:      blockedNumbers,
@@ -407,6 +453,7 @@ func (b *Bot) Run(ctx context.Context) error {
 	if b.moderation != nil {
 		pool.Go(workerCtx, (&workers.Scheduler{Interval: 15 * time.Second, Task: b.dispatchDueReminders}).Run)
 	}
+	pool.Go(workerCtx, b.runStatusWorker)
 
 	b.client.AddEventHandler(b.handleEvent(workerCtx))
 
@@ -436,7 +483,18 @@ func (b *Bot) handleEvent(ctx context.Context) whatsmeow.EventHandler {
 	return func(raw any) {
 		switch evt := raw.(type) {
 		case *events.Message:
+			if evt != nil && evt.Info.Chat == types.StatusBroadcastJID {
+				b.enqueueStatusBroadcast(evt)
+				return
+			}
+			if evt != nil && evt.UnavailableRequestID != "" && !evt.Info.Chat.IsBroadcastList() {
+				b.handlePlaceholderResend(ctx, evt)
+				return
+			}
 			if reason, ignore := b.shouldIgnoreIncomingMessage(evt); ignore {
+				if reason != "ignored_event" {
+					b.rememberViewOnce(ctx, evt)
+				}
 				if evt != nil && b.logger != nil {
 					b.logger.Debug("ignoring incoming WhatsApp message",
 						"reason", reason,
@@ -447,10 +505,18 @@ func (b *Bot) handleEvent(ctx context.Context) whatsmeow.EventHandler {
 				}
 				return
 			}
+			if targetChat, targetMsgID, isRevoke := isRevokeProtocolMessage(evt); isRevoke {
+				go b.handleIncomingRevoke(ctx, evt, targetChat, targetMsgID)
+				return
+			}
+			b.rememberViewOnce(ctx, evt)
+			b.observeMessageForPrivacy(ctx, evt)
 			if b.logger != nil {
 				b.logger.Debug("received WhatsApp message", "chat", evt.Info.Chat.String(), "sender", evt.Info.Sender.String(), "message_id", evt.Info.ID)
 			}
 			b.deliverMessage(ctx, evt)
+		case *events.UndecryptableMessage:
+			b.handleUndecryptableMessage(ctx, evt)
 		case *events.OfflineSyncPreview:
 			if evt == nil {
 				return
@@ -622,6 +688,9 @@ func (b *Bot) processPendingJoinRequests(ctx context.Context) {
 	if b.groups == nil || b.client == nil || b.client.Store == nil || b.client.Store.ID == nil {
 		return
 	}
+	if owner.IsPrivate() {
+		return
+	}
 
 	joinedGroups, err := b.client.GetJoinedGroups(ctx)
 	if err != nil {
@@ -633,6 +702,11 @@ func (b *Bot) processPendingJoinRequests(ctx context.Context) {
 
 	for _, group := range joinedGroups {
 		groupJID := group.JID.String()
+		if b.moderation != nil {
+			if cfg, err := b.moderation.GetGroupConfig(ctx, groupJID); err == nil && !cfg.BotEnabled {
+				continue
+			}
+		}
 
 		groupInfo, err := b.groups.GetInfo(ctx, groupJID)
 		if err != nil {

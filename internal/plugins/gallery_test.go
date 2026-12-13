@@ -316,8 +316,8 @@ cp %q "$dest/02.mp4"
 	if err != nil {
 		t.Fatalf("handleDownloadPollVote gallery failed: %v", err)
 	}
-	if len(replies) != 4 {
-		t.Fatalf("expected 4 replies (revoke, status, image, video), got %d: %+v", len(replies), replies)
+	if len(replies) != 3 {
+		t.Fatalf("expected 3 replies (revoke, status, album), got %d: %+v", len(replies), replies)
 	}
 	if replies[0].RevokeMessageID != pollID {
 		t.Fatalf("expected revoke of %q, got %q", pollID, replies[0].RevokeMessageID)
@@ -325,8 +325,11 @@ cp %q "$dest/02.mp4"
 	if !strings.Contains(replies[1].Text, "Downloading") {
 		t.Fatalf("expected downloading status, got %q", replies[1].Text)
 	}
-	if replies[2].Image == nil || replies[3].Video == nil {
-		t.Fatalf("expected Image then Video slide, got %+v and %+v", replies[2], replies[3])
+	if replies[2].Album == nil || len(replies[2].Album.Items) != 2 {
+		t.Fatalf("expected 2-item Album reply, got %+v", replies[2].Album)
+	}
+	if replies[2].Album.Items[0].Kind != command.MediaImage || replies[2].Album.Items[1].Kind != command.MediaVideo {
+		t.Fatalf("expected Image then Video album items, got %+v", replies[2].Album.Items)
 	}
 
 	var second []command.Reply

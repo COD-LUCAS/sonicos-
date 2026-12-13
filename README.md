@@ -36,6 +36,8 @@ Configuration is entirely environment-based. `.env.example` contains the full an
 | `FFMPEG_PATH` | `ffmpeg` | Path to the ffmpeg binary. |
 | `BOT_OWNER` | _(empty)_ | Owner phone number. |
 | `BOT_OWNER_JIDS` | _(empty)_ | Comma-separated owner numbers/JIDs (merged with `BOT_OWNER`). |
+| `BOT_MODE` | `public` | Access mode: `public` (everyone) or `private` (bot account, owners & sudo only). |
+| `BOT_SUDO` / `SUDO_NUMBERS` | _(empty)_ | Comma-separated sudo phone numbers/JIDs allowed in `private` mode. |
 | `AUTO_APPROVE_REQUESTS` | `false` | Auto-approve group join requests (`true`/`1`/`yes`). |
 | `BLOCKED_NUMBERS` | _(empty)_ | Comma-separated numbers to auto-reject. |
 | `CORS_ALLOWED_ORIGINS` | _(empty)_ | Extra allowed CORS origins (same-origin always allowed). |

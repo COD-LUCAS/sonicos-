@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/SafwanGanz/Sonicos/internal/commands"
+	"github.com/SafwanGanz/Sonicos/internal/functions/privacy"
 	"github.com/polymorfa/hypermeow"
 	"github.com/polymorfa/hypermeow/types"
 )
@@ -120,6 +121,21 @@ func (g *groupService) GetJoinedGroups(ctx context.Context) ([]*types.GroupInfo,
 		g.Prime(info)
 	}
 	return joined, nil
+}
+
+func (g *groupService) ListJoined(ctx context.Context) ([]command.GroupInfo, error) {
+	joined, err := g.GetJoinedGroups(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]command.GroupInfo, 0, len(joined))
+	for _, info := range joined {
+		if info == nil {
+			continue
+		}
+		out = append(out, convertGroupInfo(g.client, info))
+	}
+	return out, nil
 }
 
 func (g *groupService) Prime(info *types.GroupInfo) {
@@ -375,6 +391,7 @@ func (g *groupService) RevokeMessage(ctx context.Context, chatJID, senderJID, me
 		}
 		sender = sender.ToNonAD()
 	}
+	privacy.Default().Cache().MarkBotRevoked(chat.String(), messageID)
 	_, err = g.client.SendMessage(ctx, chat, g.client.BuildRevoke(chat, sender, types.MessageID(messageID)))
 	return err
 }

@@ -11,6 +11,7 @@ import (
 
 	"github.com/SafwanGanz/Sonicos/internal/commands"
 	"github.com/SafwanGanz/Sonicos/internal/dispatcher"
+	"github.com/SafwanGanz/Sonicos/internal/functions/privacy"
 	"github.com/polymorfa/hypermeow/proto/waE2E"
 	"github.com/polymorfa/hypermeow/types"
 	"github.com/polymorfa/hypermeow/types/events"
@@ -62,6 +63,10 @@ var quotedAudioCommands = map[string]struct{}{
 	"merge":        {},
 	"voice":        {},
 	"sound":        {},
+	"tape":         {},
+	"deck":         {},
+	"tapedeck":     {},
+	"cassette":     {},
 }
 
 func maybeNeedsQuotedStickerAudio(text string) bool {
@@ -70,6 +75,9 @@ func maybeNeedsQuotedStickerAudio(text string) bool {
 		return false
 	}
 	first := fields[0]
+	if _, ok := quotedAudioCommands[strings.ToLower(first)]; ok {
+		return true
+	}
 	r, _ := utf8.DecodeRuneInString(first)
 	if unicode.IsLetter(r) || unicode.IsDigit(r) {
 		return false
@@ -152,10 +160,34 @@ func (b *Bot) processMessage(ctx context.Context, evt *events.Message) error {
 	message.ProfileLookup = b.welcomeService
 	if b.groups != nil {
 		message.GroupService = b.groups
+		if message.Group && message.SenderAlt == "" && strings.HasSuffix(strings.ToLower(message.Sender), "@lid") {
+			if info, err := b.groups.GetInfo(ctx, message.Chat); err == nil {
+				senderUser := stripJIDUser(message.Sender)
+				for _, p := range info.Participants {
+					if stripJIDUser(p.LID) == senderUser || stripJIDUser(p.JID) == senderUser {
+						if p.PhoneNumber != "" {
+							message.SenderAlt = p.PhoneNumber
+							break
+						}
+						if p.JID != "" && !strings.HasSuffix(strings.ToLower(p.JID), "@lid") {
+							message.SenderAlt = p.JID
+							break
+						}
+					}
+				}
+			}
+		}
 	}
 	b.hydrateQuotedSoundSticker(ctx, &message)
+	b.hydrateQuotedViewOnce(ctx, &message)
 
 	reply := func(ctx context.Context, response command.Reply) error {
+		if response.Album != nil && len(response.Album.Items) > 0 {
+			return b.sendAlbumReply(ctx, evt.Info.Chat, *response.Album, evt)
+		}
+		if response.RichHTML != nil {
+			return b.sendRichHTMLReply(ctx, evt.Info.Chat, *response.RichHTML)
+		}
 		var outgoing *waE2E.Message
 		var err error
 		switch {
@@ -166,6 +198,7 @@ func (b *Bot) processMessage(ctx context.Context, evt *events.Message) error {
 			}
 			outgoing = b.client.BuildReaction(evt.Info.Chat, sender, evt.Info.ID, response.Reaction)
 		case response.RevokeMessageID != "":
+			privacy.Default().Cache().MarkBotRevoked(evt.Info.Chat.ToNonAD().String(), response.RevokeMessageID)
 			outgoing = b.client.BuildRevoke(evt.Info.Chat, types.EmptyJID, types.MessageID(response.RevokeMessageID))
 		case response.Poll != nil:
 			outgoing = b.client.BuildPollCreation(response.Poll.Name, response.Poll.Options, response.Poll.SelectableCount)
