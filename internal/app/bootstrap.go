@@ -32,9 +32,9 @@ type App struct {
 	registry *command.Registry
 	db       *sql.DB
 	store    *sqlstore.Container
-	queue     *queue.Queue
-	modStore  *moderation.SQLStore
-	bot       *whatsapp.Bot
+	queue    *queue.Queue
+	modStore *moderation.SQLStore
+	bot      *whatsapp.Bot
 	server   *http.Server
 }
 
@@ -48,6 +48,9 @@ func Bootstrap(ctx context.Context) (*App, error) {
 
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: logLevel(cfg.LogLevel)}))
 	slog.SetDefault(logger)
+	if cfg.CloudEphemeral {
+		logger.Warn("SQLite storage is temporary; redeploying can lose WhatsApp pairing and settings", "platform", cfg.CloudPlatform, "fix", "set a persistent PostgreSQL DATABASE_URL or mount a volume at the SQLite directory (/app/data by default)")
+	}
 
 	owner.Set(cfg.OwnerJIDs)
 	owner.SetEnvSudo(cfg.SudoNumbers)
@@ -66,6 +69,7 @@ func Bootstrap(ctx context.Context) (*App, error) {
 	}
 
 	deduper := queue.NewMemory()
+	deduper.SetCommandTimeout(cfg.CommandTimeout)
 	processor, err := command.NewProcessor(registry, deduper, cfg.Prefix, cfg.CommandTimeout, logger)
 	if err != nil {
 		_ = store.Close()
@@ -90,6 +94,7 @@ func Bootstrap(ctx context.Context) (*App, error) {
 		_ = db.Close()
 		return nil, err
 	}
+	q.SetCommandTimeout(cfg.CommandTimeout)
 	bot.SetMessageQueue(q)
 
 	modStore, err := moderation.NewSQLStore(ctx, db, cfg.DatabaseDriver)
@@ -176,8 +181,25 @@ func (a *App) buildServer() *http.Server {
 // long-lived Server-Sent Events (/events) are not cut off.
 func (a *App) newServer(handler http.Handler) *http.Server {
 	return &http.Server{
-		Addr:              ":" + a.cfg.Port,
-		Handler:           handler,
+		Addr: ":" + a.cfg.Port,
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/ready" {
+				handler.ServeHTTP(w, r)
+				return
+			}
+			w.Header().Set("Cache-Control", "no-store")
+			if r.Method != http.MethodGet && r.Method != http.MethodHead {
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
+			ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+			defer cancel()
+			if a.db == nil || a.db.PingContext(ctx) != nil {
+				http.Error(w, "unavailable", http.StatusServiceUnavailable)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+		}),
 		ReadTimeout:       15 * time.Second,
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       120 * time.Second,
