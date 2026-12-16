@@ -99,6 +99,54 @@ func TestSQLStoreGroupConfigShieldsAndBackground(t *testing.T) {
 	}
 }
 
+func TestSQLStoreGroupMessageRestrictionsPersistAndStayScoped(t *testing.T) {
+	ctx := context.Background()
+	store := openTestSQLStore(t)
+	groupA := "1203630001@g.us"
+	groupB := "1203630002@g.us"
+	alicePN := "15551234567@s.whatsapp.net"
+	aliceLID := "alice-lid@lid"
+	bob := "15557654321@s.whatsapp.net"
+
+	if err := store.SetGroupMessageRestrictions(ctx, groupA, []string{alicePN, aliceLID, alicePN}, []string{"text", "video", "text"}); err != nil {
+		t.Fatalf("SetGroupMessageRestrictions: %v", err)
+	}
+
+	assertRestricted := func(group string, users []string, kind string, want bool) {
+		t.Helper()
+		got, err := store.IsGroupMessageRestricted(ctx, group, users, kind)
+		if err != nil {
+			t.Fatalf("IsGroupMessageRestricted(%s, %v, %s): %v", group, users, kind, err)
+		}
+		if got != want {
+			t.Errorf("IsGroupMessageRestricted(%s, %v, %s) = %v, want %v", group, users, kind, got, want)
+		}
+	}
+	assertRestricted(groupA, []string{aliceLID}, "text", true)
+	assertRestricted(groupA, []string{alicePN}, "video", true)
+	assertRestricted(groupA, []string{alicePN}, "image", false)
+	assertRestricted(groupA, []string{bob}, "text", false)
+	assertRestricted(groupB, []string{alicePN, aliceLID}, "text", false)
+
+	if err := store.SetGroupMessageRestrictions(ctx, groupA, []string{alicePN, aliceLID}, []string{"image"}); err != nil {
+		t.Fatalf("replace GroupMessageRestrictions: %v", err)
+	}
+	assertRestricted(groupA, []string{aliceLID}, "text", false)
+	assertRestricted(groupA, []string{alicePN}, "image", true)
+
+	restartedStore, err := NewSQLStore(ctx, store.db, "sqlite3")
+	if err != nil {
+		t.Fatalf("reopen SQL store: %v", err)
+	}
+	got, err := restartedStore.IsGroupMessageRestricted(ctx, groupA, []string{aliceLID}, "image")
+	if err != nil || !got {
+		t.Fatalf("restriction did not survive store restart: restricted=%v err=%v", got, err)
+	}
+	if err := restartedStore.SetGroupMessageRestrictions(ctx, groupA, []string{bob}, []string{"voice"}); err == nil {
+		t.Fatal("expected unsupported message type to be rejected")
+	}
+}
+
 func TestSQLStoreActivityAndReminders(t *testing.T) {
 	ctx := context.Background()
 	store := openTestSQLStore(t)

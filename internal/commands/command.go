@@ -34,6 +34,8 @@ type ModerationStore interface {
 	AddStrike(ctx context.Context, groupJID, userID string) (int, error)
 	GetStrikes(ctx context.Context, groupJID, userID string) (int, error)
 	ResetStrikes(ctx context.Context, groupJID, userID string) error
+	SetGroupMessageRestrictions(ctx context.Context, groupJID string, userJIDs, messageTypes []string) error
+	IsGroupMessageRestricted(ctx context.Context, groupJID string, userJIDs []string, messageType string) (bool, error)
 	RememberSticker(ctx context.Context, groupJID, messageID string, info StickerInfo) error
 	LookupSticker(ctx context.Context, groupJID, messageID string) (StickerInfo, bool, error)
 	GetShields(ctx context.Context, groupJID string) (GroupShields, error)

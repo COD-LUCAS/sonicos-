@@ -98,7 +98,7 @@ var shortDesc = map[string]string{
 	"approval":         "Toggle join approval mode",
 	"approve":          "Approve pending join requests",
 	"del":              "Delete quoted message",
-	"restrict":         "Delete a member's text/video/audio/voice/viewonce/sticker messages",
+	"restrict":         "Automatically delete selected message types from one group member",
 	"demote":           "Demote admin to member",
 	"ephemeral":        "Set disappearing timer",
 	"goodbye":          "Farewell message & preview",

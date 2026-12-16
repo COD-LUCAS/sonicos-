@@ -2,223 +2,279 @@ package plugins
 
 import (
 	"context"
+	"reflect"
+	"strings"
 	"testing"
-	"time"
 
 	"github.com/SafwanGanz/Sonicos/internal/commands"
 )
 
 func TestParseRestrictTypes(t *testing.T) {
-	types, invalid := parseRestrictTypes([]string{"text", "video", "audio", "voice", "viewonce", "sticker"})
-	if len(invalid) != 0 {
-		t.Fatalf("unexpected invalid tokens: %v", invalid)
-	}
-	if len(types) != 6 {
-		t.Fatalf("expected 6 types, got %d", len(types))
-	}
-
-	// Aliases collapse to viewonce.
-	types, invalid = parseRestrictTypes([]string{"vv", "view-once"})
-	if len(invalid) != 0 {
-		t.Fatalf("unexpected invalid: %v", invalid)
-	}
-	if len(types) != 1 || types[0] != restrictViewOnce {
-		t.Fatalf("expected single viewonce, got %v", types)
-	}
-
-	// Unknown option reported, valid ones kept.
-	types, invalid = parseRestrictTypes([]string{"text", "bogus"})
-	if len(invalid) != 1 || invalid[0] != "bogus" {
-		t.Fatalf("expected bogus invalid, got %v", invalid)
-	}
-	if len(types) != 1 || types[0] != restrictText {
-		t.Fatalf("expected text only, got %v", types)
-	}
-}
-
-func TestRestrictedStoreRecordAndRestrict(t *testing.T) {
-	s := newRestrictedStore()
-	chat := "1203630001@g.us"
-	alice := "15551234567@s.whatsapp.net"
-	bob := "15557654321@s.whatsapp.net"
-	base := time.Now()
-
-	s.Record(chat, alice, restrictedEntry{MessageID: "a1", Kind: restrictText, Timestamp: base})
-	s.Record(chat, alice, restrictedEntry{MessageID: "a2", Kind: restrictVideo, Timestamp: base})
-	s.Record(chat, alice, restrictedEntry{MessageID: "a3", Kind: restrictVoice, Timestamp: base})
-	s.Record(chat, bob, restrictedEntry{MessageID: "b1", Kind: restrictText, Timestamp: base})
-
-	// Restrict alice text only: removes a1, keeps a2/a3.
-	entries := s.Entries(chat, alice)
-	matched := matchedEntries(entries, []restrictType{restrictText})
-	if len(matched) != 1 || matched[0].MessageID != "a1" {
-		t.Fatalf("expected a1 matched, got %+v", matched)
-	}
-	s.Remove(chat, alice, matched)
-	remaining := s.Entries(chat, alice)
-	if len(remaining) != 2 {
-		t.Fatalf("expected 2 remaining for alice, got %d", len(remaining))
-	}
-
-	// Restrict all types for bob: removes b1.
-	all := matchedEntries(s.Entries(chat, bob), nil)
-	if len(all) != 1 {
-		t.Fatalf("expected 1 for bob all, got %d", len(all))
-	}
-	s.Remove(chat, bob, all)
-	if got := len(s.Entries(chat, bob)); got != 0 {
-		t.Fatalf("expected bob empty, got %d", got)
-	}
-}
-
-func TestDeleteRestrictedCmdRequiresAdminAndBotAdmin(t *testing.T) {
-	// Non-admin sender should be rejected before touching the store.
-	msg := command.Message{
-		Chat:         "1203630001@g.us",
-		Sender:       "15551234567@s.whatsapp.net",
-		Group:        true,
-		GroupService: &stubGroupService{info: command.GroupInfo{JID: "1203630001@g.us"}},
-	}
-	var got command.Reply
-	err := deleteRestrictedCmd(context.Background(), msg, []string{"text"}, func(_ context.Context, r command.Reply) error {
-		got = r
-		return nil
-	})
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if got.Text == "" {
-		t.Fatal("expected a denial reply for non-admin")
-	}
-}
-
-func TestDeleteRestrictedCmdAllMembers(t *testing.T) {
-	s := newRestrictedStore()
-	// Reset the singleton to a fresh store so the test is isolated.
-	restrictedStoreInstance = s
-
-	chat := "1203630001@g.us"
-	alice := "15551234567@s.whatsapp.net"
-	bob := "15557654321@s.whatsapp.net"
-	base := time.Now()
-	s.Record(chat, alice, restrictedEntry{MessageID: "a1", Kind: restrictText, Timestamp: base})
-	s.Record(chat, bob, restrictedEntry{MessageID: "b1", Kind: restrictVideo, Timestamp: base})
-
-	info := command.GroupInfo{
-		JID:    chat,
-		BotJID: "120000000000000000000@s.whatsapp.net",
-		Participants: []command.GroupParticipant{
-			{JID: "15559990000@s.whatsapp.net", IsAdmin: true},
-			{JID: alice},
-			{JID: bob},
-			{JID: "120000000000000000000@s.whatsapp.net", IsAdmin: true},
+	tests := []struct {
+		name        string
+		input       []string
+		wantTypes   []restrictType
+		wantInvalid []string
+	}{
+		{
+			name:      "all supported",
+			input:     []string{"text,video,audio", "sticker,document,image"},
+			wantTypes: allRestrictTypes,
+		},
+		{
+			name:      "deduplicates and ignores empty values",
+			input:     []string{" Text,,video,text, "},
+			wantTypes: []restrictType{restrictText, restrictVideo},
+		},
+		{
+			name:        "reports unknown types",
+			input:       []string{"text,voice,bogus"},
+			wantTypes:   []restrictType{restrictText},
+			wantInvalid: []string{"voice", "bogus"},
 		},
 	}
-	svc := &revokingGroupService{info: info}
-	msg := command.Message{
-		Chat:         chat,
-		Sender:       "15559990000@s.whatsapp.net",
-		Group:        true,
-		GroupService: svc,
-	}
 
-	var got command.Reply
-	if err := deleteRestrictedCmd(context.Background(), msg, []string{"text"}, func(_ context.Context, r command.Reply) error {
-		got = r
-		return nil
-	}); err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	// text option applies to all: a1 (text) revoked; b1 is video and should remain.
-	if len(svc.revoked) != 1 || svc.revoked[0] != "a1" {
-		t.Fatalf("expected a1 revoked, got %v", svc.revoked)
-	}
-	if !containsText(got.Text, "1") {
-		t.Fatalf("expected success reply mentioning 1 deletion, got: %s", got.Text)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			gotTypes, gotInvalid := parseRestrictTypes(tt.input)
+			if !reflect.DeepEqual(gotTypes, tt.wantTypes) {
+				t.Fatalf("parseRestrictTypes() types = %v, want %v", gotTypes, tt.wantTypes)
+			}
+			if !reflect.DeepEqual(gotInvalid, tt.wantInvalid) {
+				t.Fatalf("parseRestrictTypes() invalid = %v, want %v", gotInvalid, tt.wantInvalid)
+			}
+		})
 	}
 }
 
-type revokingGroupService struct {
-	command.GroupService
-	info    command.GroupInfo
-	revoked []string
+type restrictTestStore struct {
+	command.ModerationStore
+	sets map[string][]string
 }
 
-func (r *revokingGroupService) GetInfo(_ context.Context, _ string) (command.GroupInfo, error) {
-	return r.info, nil
-}
-
-func (r *revokingGroupService) RevokeMessage(_ context.Context, _, sender, messageID string) error {
-	r.revoked = append(r.revoked, messageID)
+func (s *restrictTestStore) SetGroupMessageRestrictions(_ context.Context, groupJID string, userJIDs, messageTypes []string) error {
+	if s.sets == nil {
+		s.sets = make(map[string][]string)
+	}
+	for _, userJID := range userJIDs {
+		s.sets[groupJID+"|"+userJID] = append([]string(nil), messageTypes...)
+	}
 	return nil
 }
 
-func TestLookupSenderMatchesLID(t *testing.T) {
-	s := newRestrictedStore()
-	chat := "1203630001@g.us"
-	s.Record(chat, "15551234567@s.whatsapp.net", restrictedEntry{MessageID: "m1", Kind: restrictText})
-	// LID form should resolve to the phone JID key.
-	if got := s.lookupSender(chat, "15551234567:1234@lid"); got != "15551234567@s.whatsapp.net" {
-		t.Fatalf("expected LID to resolve to phone JID, got %q", got)
-	}
-	// Unknown target resolves to "".
-	if got := s.lookupSender(chat, "9999999999@s.whatsapp.net"); got != "" {
-		t.Fatalf("expected empty for unknown, got %q", got)
+type restrictTestGroupService struct {
+	command.GroupService
+	info command.GroupInfo
+}
+
+func (s *restrictTestGroupService) GetInfo(_ context.Context, _ string) (command.GroupInfo, error) {
+	return s.info, nil
+}
+
+func restrictTestGroupInfo() command.GroupInfo {
+	return command.GroupInfo{
+		JID:    "1203630001@g.us",
+		BotJID: "19990000000@s.whatsapp.net",
+		BotLID: "bot-lid@lid",
+		Participants: []command.GroupParticipant{
+			{JID: "15559990000@s.whatsapp.net", IsAdmin: true},
+			{JID: "15551234567@s.whatsapp.net", LID: "alice-lid@lid", PhoneNumber: "15551234567@s.whatsapp.net"},
+			{JID: "19990000000@s.whatsapp.net", LID: "bot-lid@lid", IsAdmin: true},
+		},
 	}
 }
 
-func TestDeleteRestrictedCmdSingleTarget(t *testing.T) {
-	restrictedStoreInstance = newRestrictedStore()
-	s := restrictedStoreInstance
-	chat := "1203630001@g.us"
-	admin := "15559990000@s.whatsapp.net"
-	alice := "15551234567@s.whatsapp.net"
-	bob := "15557654321@s.whatsapp.net"
-	base := time.Now()
-	s.Record(chat, alice, restrictedEntry{MessageID: "a-text", Kind: restrictText, Timestamp: base})
-	s.Record(chat, alice, restrictedEntry{MessageID: "a-video", Kind: restrictVideo, Timestamp: base})
-	s.Record(chat, bob, restrictedEntry{MessageID: "b-text", Kind: restrictText, Timestamp: base})
-
-	info := command.GroupInfo{JID: chat, BotJID: "120000000000000000000@s.whatsapp.net", Participants: []command.GroupParticipant{
-		{JID: admin, IsAdmin: true},
-		{JID: alice}, {JID: bob},
-		{JID: "120000000000000000000@s.whatsapp.net", IsAdmin: true},
-	}}
-	svc := &revokingGroupService{info: info}
+func TestDeleteRestrictedCmdSetsMentionedMemberTypes(t *testing.T) {
+	store := &restrictTestStore{}
 	msg := command.Message{
-		Chat:          chat,
-		Sender:        admin,
-		Group:         true,
-		GroupService:  svc,
-		MentionedJIDs: []string{alice},
+		Chat:            "1203630001@g.us",
+		Sender:          "15559990000@s.whatsapp.net",
+		Group:           true,
+		MentionedJIDs:   []string{"alice-lid@lid"},
+		GroupService:    &restrictTestGroupService{info: restrictTestGroupInfo()},
+		ModerationStore: store,
 	}
-
-	var got command.Reply
-	if err := deleteRestrictedCmd(context.Background(), msg, []string{"text"}, func(_ context.Context, r command.Reply) error {
-		got = r
+	var response command.Reply
+	if err := deleteRestrictedCmd(context.Background(), msg, []string{"text,video", "@Alice"}, func(_ context.Context, got command.Reply) error {
+		response = got
 		return nil
 	}); err != nil {
-		t.Fatalf("unexpected error: %v", err)
+		t.Fatalf("deleteRestrictedCmd: %v", err)
 	}
-	// Only alice's text revoked; alice's video and bob's text remain.
-	if len(svc.revoked) != 1 || svc.revoked[0] != "a-text" {
-		t.Fatalf("expected only a-text revoked, got %v", svc.revoked)
+	for _, alias := range []string{"15551234567@s.whatsapp.net", "alice-lid@lid"} {
+		if got := store.sets[msg.Chat+"|"+alias]; !reflect.DeepEqual(got, []string{"text", "video"}) {
+			t.Errorf("restriction for %s = %v", alias, got)
+		}
 	}
-	if !containsText(got.Text, "1") {
-		t.Fatalf("expected 1 deletion in reply, got: %s", got.Text)
-	}
-	if got := len(s.Entries(chat, alice)); got != 1 {
-		t.Fatalf("expected alice to have 1 remaining (video), got %d", got)
+	if !strings.Contains(response.Text, "text, video") || !reflect.DeepEqual(response.Mentions, []string{"15551234567@s.whatsapp.net"}) {
+		t.Fatalf("unexpected success reply: %+v", response)
 	}
 }
 
-func containsText(haystack, needle string) bool {
-	return len(haystack) >= len(needle) && (func() bool {
-		for i := 0; i+len(needle) <= len(haystack); i++ {
-			if haystack[i:i+len(needle)] == needle {
-				return true
-			}
+func TestDeleteRestrictedCmdSetsQuotedMemberTypes(t *testing.T) {
+	store := &restrictTestStore{}
+	msg := command.Message{
+		Chat:            "1203630001@g.us",
+		Sender:          "15559990000@s.whatsapp.net",
+		Group:           true,
+		QuotedMessageID: "quoted-message",
+		QuotedSender:    "alice-lid@lid",
+		GroupService:    &restrictTestGroupService{info: restrictTestGroupInfo()},
+		ModerationStore: store,
+	}
+	if err := deleteRestrictedCmd(context.Background(), msg, []string{"image,document,sticker"}, func(context.Context, command.Reply) error {
+		return nil
+	}); err != nil {
+		t.Fatalf("deleteRestrictedCmd: %v", err)
+	}
+	want := []string{"image", "document", "sticker"}
+	for _, alias := range []string{"15551234567@s.whatsapp.net", "alice-lid@lid"} {
+		if got := store.sets[msg.Chat+"|"+alias]; !reflect.DeepEqual(got, want) {
+			t.Errorf("restriction for %s = %v, want %v", alias, got, want)
 		}
-		return false
-	})()
+	}
+}
+
+func TestDeleteRestrictedCmdRequiresGroupAdmins(t *testing.T) {
+	tests := []struct {
+		name        string
+		group       bool
+		issuerAdmin bool
+		botAdmin    bool
+		wantText    string
+	}{
+		{name: "not a group", group: false, issuerAdmin: true, botAdmin: true, wantText: "only be used in a group"},
+		{name: "issuer not admin", group: true, issuerAdmin: false, botAdmin: true, wantText: "Only current group admins"},
+		{name: "bot not admin", group: true, issuerAdmin: true, botAdmin: false, wantText: "I need to be a group admin"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			info := restrictTestGroupInfo()
+			info.Participants[0].IsAdmin = tt.issuerAdmin
+			info.Participants[2].IsAdmin = tt.botAdmin
+			store := &restrictTestStore{}
+			msg := command.Message{
+				Chat:            info.JID,
+				Sender:          info.Participants[0].JID,
+				Group:           tt.group,
+				MentionedJIDs:   []string{"alice-lid@lid"},
+				GroupService:    &restrictTestGroupService{info: info},
+				ModerationStore: store,
+			}
+			var response command.Reply
+			err := deleteRestrictedCmd(context.Background(), msg, []string{"text"}, func(_ context.Context, got command.Reply) error {
+				response = got
+				return nil
+			})
+			if err != nil {
+				t.Fatalf("deleteRestrictedCmd: %v", err)
+			}
+			if !strings.Contains(response.Text, tt.wantText) {
+				t.Fatalf("response %q does not contain %q", response.Text, tt.wantText)
+			}
+			if len(store.sets) != 0 {
+				t.Fatalf("restriction was saved despite denied request: %v", store.sets)
+			}
+		})
+	}
+}
+
+func TestDeleteRestrictedCmdDoesNotTrustMatchingJIDUserAcrossServers(t *testing.T) {
+	info := restrictTestGroupInfo()
+	msg := command.Message{
+		Chat:            info.JID,
+		Sender:          "15559990000@lid",
+		Group:           true,
+		MentionedJIDs:   []string{"alice-lid@lid"},
+		GroupService:    &restrictTestGroupService{info: info},
+		ModerationStore: &restrictTestStore{},
+	}
+	var response command.Reply
+	if err := deleteRestrictedCmd(context.Background(), msg, []string{"text"}, func(_ context.Context, got command.Reply) error {
+		response = got
+		return nil
+	}); err != nil {
+		t.Fatalf("deleteRestrictedCmd: %v", err)
+	}
+	if !strings.Contains(response.Text, "Only current group admins") {
+		t.Fatalf("expected unverified sender JID to be denied, got %q", response.Text)
+	}
+}
+
+func TestDeleteRestrictedCmdRejectsInvalidTargetsAndTypes(t *testing.T) {
+	tests := []struct {
+		name string
+		args []string
+		msg  command.Message
+		want string
+	}{
+		{
+			name: "missing types",
+			msg:  command.Message{MentionedJIDs: []string{"alice-lid@lid"}},
+			want: "Usage:",
+		},
+		{
+			name: "missing target",
+			args: []string{"text"},
+			want: "Mention one valid group member",
+		},
+		{
+			name: "invalid mention metadata",
+			args: []string{"text", "@Alice"},
+			msg:  command.Message{MentionedJIDs: []string{"unverified@lid"}},
+			want: "Mention one valid group member",
+		},
+		{
+			name: "cannot target command issuer",
+			args: []string{"text"},
+			msg:  command.Message{MentionedJIDs: []string{"15559990000@s.whatsapp.net"}},
+			want: "cannot restrict yourself",
+		},
+		{
+			name: "cannot target bot",
+			args: []string{"text"},
+			msg:  command.Message{MentionedJIDs: []string{"bot-lid@lid"}},
+			want: "cannot restrict yourself",
+		},
+		{
+			name: "invalid type",
+			args: []string{"voice"},
+			msg:  command.Message{MentionedJIDs: []string{"alice-lid@lid"}},
+			want: "Unknown message type",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			info := restrictTestGroupInfo()
+			store := &restrictTestStore{}
+			msg := tt.msg
+			msg.Chat = info.JID
+			msg.Sender = info.Participants[0].JID
+			msg.Group = true
+			msg.GroupService = &restrictTestGroupService{info: info}
+			msg.ModerationStore = store
+			var response command.Reply
+			if err := deleteRestrictedCmd(context.Background(), msg, tt.args, func(_ context.Context, got command.Reply) error {
+				response = got
+				return nil
+			}); err != nil {
+				t.Fatalf("deleteRestrictedCmd: %v", err)
+			}
+			if !strings.Contains(response.Text, tt.want) {
+				t.Fatalf("response %q does not contain %q", response.Text, tt.want)
+			}
+			if len(store.sets) != 0 {
+				t.Fatalf("unexpected saved restrictions: %v", store.sets)
+			}
+		})
+	}
+}
+
+func TestRestrictUsageUsesConfiguredPrefix(t *testing.T) {
+	previous := command.CurrentPrefix()
+	command.SetCurrentPrefix("#")
+	t.Cleanup(func() { command.SetCurrentPrefix(previous) })
+	if got := restrictUsageHelp(); !strings.Contains(got, "#restrict") || strings.Contains(got, "!restrict") {
+		t.Fatalf("usage does not use configured prefix: %q", got)
+	}
 }

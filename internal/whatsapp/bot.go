@@ -13,9 +13,9 @@ import (
 
 	"github.com/SafwanGanz/Sonicos/internal/commands"
 	"github.com/SafwanGanz/Sonicos/internal/dispatcher"
+	"github.com/SafwanGanz/Sonicos/internal/functions/privacy"
 	"github.com/SafwanGanz/Sonicos/internal/functions/welcome"
 	"github.com/SafwanGanz/Sonicos/internal/owner"
-	"github.com/SafwanGanz/Sonicos/internal/plugins"
 	"github.com/SafwanGanz/Sonicos/internal/queue"
 	"github.com/SafwanGanz/Sonicos/internal/workers"
 	"github.com/polymorfa/hypermeow"
@@ -544,7 +544,9 @@ func (b *Bot) handleEvent(ctx context.Context) whatsmeow.EventHandler {
 			}
 			b.rememberViewOnce(ctx, evt)
 			b.observeMessageForPrivacy(ctx, evt)
-			b.recordRestrictedMessage(evt)
+			if b.enforceRestrictedMessage(ctx, evt) {
+				return
+			}
 			if b.logger != nil {
 				b.logger.Debug("received WhatsApp message", "chat", evt.Info.Chat.String(), "sender", evt.Info.Sender.String(), "message_id", evt.Info.ID)
 			}
@@ -823,25 +825,137 @@ func jidUser(jid string) string {
 	return jid
 }
 
-// recordRestrictedMessage indexes a group message by category so admins can
-// revoke it later with !restrict. Bot messages and non-group messages are skipped.
-func (b *Bot) recordRestrictedMessage(evt *events.Message) {
-	if evt == nil || evt.Message == nil || evt.Info.IsFromMe || !evt.Info.IsGroup {
-		return
+func (b *Bot) enforceRestrictedMessage(ctx context.Context, evt *events.Message) bool {
+	if b == nil {
+		return false
 	}
+	return enforceRestrictedMessage(ctx, evt, b.moderation, b.groups, b.logger, b.botJIDs())
+}
+
+func (b *Bot) botJIDs() []string {
+	if b == nil || b.client == nil || b.client.Store == nil {
+		return nil
+	}
+	var jids []string
+	if b.client.Store.ID != nil {
+		jids = append(jids, b.client.Store.ID.ToNonAD().String())
+	}
+	if lid := b.client.Store.GetLID(); !lid.IsEmpty() {
+		jids = append(jids, lid.ToNonAD().String())
+	}
+	return jids
+}
+
+func enforceRestrictedMessage(
+	ctx context.Context,
+	evt *events.Message,
+	store command.ModerationStore,
+	groups command.GroupService,
+	logger *slog.Logger,
+	botJIDs []string,
+) bool {
+	if evt == nil || evt.Message == nil || evt.Info.IsFromMe || !evt.Info.IsGroup ||
+		evt.Info.IsGroupStatus || hasGroupStatusWrapper(evt.Message) {
+		return false
+	}
+	if isRestrictCommandMessage(evt.Message) {
+		return false
+	}
+
 	chat := evt.Info.Chat.ToNonAD().String()
 	sender := evt.Info.Sender.ToNonAD().String()
-	if sender == "" {
-		return
+	messageID := string(evt.Info.ID)
+	if chat == "" || sender == "" || messageID == "" {
+		return false
 	}
-	if b.client != nil && b.client.Store != nil && b.client.Store.ID != nil && jidUser(sender) == jidUser(b.client.Store.ID.User) {
-		return
+	if jidInList(sender, botJIDs) || jidInList(evt.Info.SenderAlt.ToNonAD().String(), botJIDs) {
+		return false
 	}
+
 	kind := classifyRestrictedKind(evt.Message)
 	if kind == "" {
+		return false
+	}
+	if store == nil {
+		logRestrictionWarning(logger, "cannot check group message restrictions without moderation storage", chat, sender, messageID, nil)
+		return false
+	}
+
+	cache := privacy.Default().Cache()
+	if cache.IsBotRevoked(chat, messageID) {
+		return true
+	}
+	senders := []string{sender}
+	if senderAlt := evt.Info.SenderAlt.ToNonAD().String(); senderAlt != "" && senderAlt != sender {
+		senders = append(senders, senderAlt)
+	}
+	restricted, err := store.IsGroupMessageRestricted(ctx, chat, senders, kind)
+	if err != nil {
+		logRestrictionWarning(logger, "check group message restriction failed", chat, sender, messageID, err)
+		return false
+	}
+	if !restricted {
+		return false
+	}
+	if groups == nil {
+		logRestrictionWarning(logger, "cannot delete restricted message without group service", chat, sender, messageID, nil)
+		return true
+	}
+
+	cache.MarkBotRevoked(chat, messageID)
+	if err := groups.RevokeMessage(ctx, chat, sender, messageID); err != nil {
+		logRestrictionWarning(logger, "delete restricted group message failed", chat, sender, messageID, err)
+	}
+	return true
+}
+
+func jidInList(jid string, candidates []string) bool {
+	jid = normalizeMessageJID(jid)
+	if jid == "" {
+		return false
+	}
+	for _, candidate := range candidates {
+		if jid == normalizeMessageJID(candidate) {
+			return true
+		}
+	}
+	return false
+}
+
+func normalizeMessageJID(jid string) string {
+	jid = strings.ToLower(strings.TrimSpace(jid))
+	user, server, ok := strings.Cut(jid, "@")
+	if !ok || user == "" || server == "" {
+		return ""
+	}
+	if device, _, hasDevice := strings.Cut(user, ":"); hasDevice {
+		user = device
+	}
+	if user == "" {
+		return ""
+	}
+	return user + "@" + server
+}
+
+func isRestrictCommandMessage(message *waE2E.Message) bool {
+	name, _, ok := command.ParseArgs(extractText(message), command.CurrentPrefix())
+	if !ok {
+		return false
+	}
+	switch strings.ToLower(name) {
+	case "restrict", "limit", "restrictmsg":
+		return true
+	default:
+		return false
+	}
+}
+
+func logRestrictionWarning(logger *slog.Logger, message, chat, sender, messageID string, err error) {
+	if logger == nil {
+		slog.Warn(message, "chat", chat, "sender", sender, "message_id", messageID, "error", err)
 		return
 	}
-	plugins.RecordRestricted(chat, sender, kind, string(evt.Info.ID), evt.Info.Timestamp)
+	logger.Warn(message, "chat", chat, "sender", sender, "message_id", messageID, "error", err)
 }
 
 // classifyRestrictedKind returns the restrict category for a raw message, or
@@ -850,37 +964,23 @@ func classifyRestrictedKind(message *waE2E.Message) string {
 	if message == nil {
 		return ""
 	}
-	viewOnce := isViewOnceEvent(&events.Message{Message: message}) || hasViewOnceWrapper(message)
-	hasAudio := message.GetAudioMessage() != nil
-	hasImage := message.GetImageMessage() != nil
-	hasVideo := message.GetVideoMessage() != nil
+	message = unwrapMessage(message, 0)
+	if message == nil {
+		return ""
+	}
+	sticker, _ := unwrapStickerMessage(message, false, 0)
 	switch {
-	case message.GetStickerMessage() != nil:
+	case sticker != nil:
 		return "sticker"
-	case viewOnce:
-		if hasAudio && !hasImage && !hasVideo {
-			return "voice"
-		}
-		if hasVideo {
-			return "video"
-		}
-		if hasAudio {
-			return "audio"
-		}
-		if hasImage {
-			return "image"
-		}
-		return "viewonce"
-	case hasVideo:
+	case message.GetVideoMessage() != nil || message.GetPtvMessage() != nil:
 		return "video"
-	case hasAudio:
-		if message.GetAudioMessage().GetPTT() {
-			return "voice"
-		}
+	case message.GetAudioMessage() != nil:
 		return "audio"
-	case hasImage:
+	case message.GetDocumentMessage() != nil:
+		return "document"
+	case message.GetImageMessage() != nil:
 		return "image"
-	case extractText(message) != "":
+	case message.GetConversation() != "" || message.GetExtendedTextMessage() != nil:
 		return "text"
 	}
 	return ""

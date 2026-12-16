@@ -134,6 +134,12 @@ func (s *SQLStore) initSchema(ctx context.Context) error {
 			strikes INTEGER NOT NULL DEFAULT 0,
 			PRIMARY KEY (group_jid, user_id)
 		)`,
+		`CREATE TABLE IF NOT EXISTS sonicos_group_message_restrictions (
+			group_jid TEXT NOT NULL,
+			user_jid TEXT NOT NULL,
+			message_type TEXT NOT NULL,
+			PRIMARY KEY (group_jid, user_jid, message_type)
+		)`,
 		`CREATE TABLE IF NOT EXISTS sonicos_seen_stickers (
 			group_jid TEXT NOT NULL,
 			message_id TEXT NOT NULL,
@@ -515,6 +521,123 @@ func (s *SQLStore) ResetStrikes(ctx context.Context, groupJID, userID string) er
 		return fmt.Errorf("reset sticker strikes: %w", err)
 	}
 	return nil
+}
+
+var supportedGroupMessageTypes = map[string]struct{}{
+	"text": {}, "video": {}, "audio": {}, "sticker": {}, "document": {}, "image": {},
+}
+
+func (s *SQLStore) SetGroupMessageRestrictions(ctx context.Context, groupJID string, userJIDs, messageTypes []string) error {
+	groupJID = strings.ToLower(strings.TrimSpace(groupJID))
+	if groupJID == "" {
+		return errors.New("group JID is required")
+	}
+
+	users := make([]string, 0, len(userJIDs))
+	seenUsers := make(map[string]struct{}, len(userJIDs))
+	for _, jid := range userJIDs {
+		jid = strings.ToLower(strings.TrimSpace(jid))
+		if jid == "" {
+			return errors.New("user JID is required")
+		}
+		if _, ok := seenUsers[jid]; ok {
+			continue
+		}
+		seenUsers[jid] = struct{}{}
+		users = append(users, jid)
+	}
+	if len(users) == 0 {
+		return errors.New("at least one user JID is required")
+	}
+
+	types := make([]string, 0, len(messageTypes))
+	seenTypes := make(map[string]struct{}, len(messageTypes))
+	for _, messageType := range messageTypes {
+		messageType = strings.ToLower(strings.TrimSpace(messageType))
+		if _, ok := supportedGroupMessageTypes[messageType]; !ok {
+			return fmt.Errorf("unsupported restricted message type %q", messageType)
+		}
+		if _, ok := seenTypes[messageType]; ok {
+			continue
+		}
+		seenTypes[messageType] = struct{}{}
+		types = append(types, messageType)
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin group message restriction update: %w", err)
+	}
+	defer tx.Rollback()
+
+	for _, userJID := range users {
+		if _, err := tx.ExecContext(ctx, s.rebind(`
+			DELETE FROM sonicos_group_message_restrictions WHERE group_jid = ? AND user_jid = ?
+		`), groupJID, userJID); err != nil {
+			return fmt.Errorf("replace restrictions for %s: %w", userJID, err)
+		}
+		for _, messageType := range types {
+			if _, err := tx.ExecContext(ctx, s.rebind(`
+				INSERT INTO sonicos_group_message_restrictions (group_jid, user_jid, message_type)
+				VALUES (?, ?, ?)
+			`), groupJID, userJID, messageType); err != nil {
+				return fmt.Errorf("save %s restriction for %s: %w", messageType, userJID, err)
+			}
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit group message restrictions: %w", err)
+	}
+	return nil
+}
+
+func (s *SQLStore) IsGroupMessageRestricted(ctx context.Context, groupJID string, userJIDs []string, messageType string) (bool, error) {
+	groupJID = strings.ToLower(strings.TrimSpace(groupJID))
+	messageType = strings.ToLower(strings.TrimSpace(messageType))
+	if groupJID == "" || len(userJIDs) == 0 {
+		return false, nil
+	}
+	if _, ok := supportedGroupMessageTypes[messageType]; !ok {
+		return false, fmt.Errorf("unsupported restricted message type %q", messageType)
+	}
+
+	users := make([]string, 0, len(userJIDs))
+	seen := make(map[string]struct{}, len(userJIDs))
+	for _, jid := range userJIDs {
+		jid = strings.ToLower(strings.TrimSpace(jid))
+		if jid == "" {
+			continue
+		}
+		if _, ok := seen[jid]; ok {
+			continue
+		}
+		seen[jid] = struct{}{}
+		users = append(users, jid)
+	}
+	if len(users) == 0 {
+		return false, nil
+	}
+
+	placeholders := strings.TrimRight(strings.Repeat("?,", len(users)), ",")
+	args := make([]any, 0, len(users)+2)
+	args = append(args, groupJID)
+	for _, userJID := range users {
+		args = append(args, userJID)
+	}
+	args = append(args, messageType)
+	query := fmt.Sprintf(`
+		SELECT 1 FROM sonicos_group_message_restrictions
+		WHERE group_jid = ? AND user_jid IN (%s) AND message_type = ? LIMIT 1
+	`, placeholders)
+	var exists int
+	err := s.db.QueryRowContext(ctx, s.rebind(query), args...).Scan(&exists)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("check group message restriction: %w", err)
+	}
+	return true, nil
 }
 
 func seenCacheKey(groupJID, messageID string) string {
