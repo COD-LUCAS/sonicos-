@@ -126,7 +126,7 @@ var shortDesc = map[string]string{
 	"warnings":         "Check user warning count",
 	"resetwarns":       "Clear user warning count",
 	"antiloud":         "Guard against earrape audio",
-	"antilink":         "Block links (warn/delete/kick + lists)",
+	"antilink":         "Moderate links and manage the group link blacklist",
 	"antiword":         "Block custom bad words & preset",
 	"antistatus":       "Block group status posts/mentions",
 	"warnlimit":        "Set warnings before auto-kick",

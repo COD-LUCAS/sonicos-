@@ -25,6 +25,12 @@ type BannedSticker struct {
 	AddedAt     int64  `json:"added_at,omitempty"`
 }
 
+type LinkBlacklistEntry struct {
+	UserJID string `json:"user_jid"`
+	AddedBy string `json:"added_by,omitempty"`
+	AddedAt int64  `json:"added_at,omitempty"`
+}
+
 type ModerationStore interface {
 	BanSticker(ctx context.Context, groupJID string, entry BannedSticker) error
 	UnbanSticker(ctx context.Context, groupJID, fileSHA256, audioSHA256 string) (bool, error)
@@ -36,6 +42,10 @@ type ModerationStore interface {
 	ResetStrikes(ctx context.Context, groupJID, userID string) error
 	SetGroupMessageRestrictions(ctx context.Context, groupJID string, userJIDs, messageTypes []string) error
 	IsGroupMessageRestricted(ctx context.Context, groupJID string, userJIDs []string, messageType string) (bool, error)
+	AddLinkBlacklist(ctx context.Context, groupJID string, userJIDs []string, addedBy string) error
+	IsLinkBlacklisted(ctx context.Context, groupJID string, userJIDs []string) (bool, error)
+	RemoveLinkBlacklist(ctx context.Context, groupJID string, userJIDs []string) (bool, error)
+	ListLinkBlacklist(ctx context.Context, groupJID string) ([]LinkBlacklistEntry, error)
 	RememberSticker(ctx context.Context, groupJID, messageID string, info StickerInfo) error
 	LookupSticker(ctx context.Context, groupJID, messageID string) (StickerInfo, bool, error)
 	GetShields(ctx context.Context, groupJID string) (GroupShields, error)

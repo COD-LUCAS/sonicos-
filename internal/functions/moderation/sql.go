@@ -140,6 +140,14 @@ func (s *SQLStore) initSchema(ctx context.Context) error {
 			message_type TEXT NOT NULL,
 			PRIMARY KEY (group_jid, user_jid, message_type)
 		)`,
+		`CREATE TABLE IF NOT EXISTS sonicos_link_blacklist (
+			group_jid TEXT NOT NULL,
+			user_jid TEXT NOT NULL,
+			canonical_jid TEXT NOT NULL,
+			added_by TEXT NOT NULL DEFAULT '',
+			added_at BIGINT NOT NULL,
+			PRIMARY KEY (group_jid, user_jid)
+		)`,
 		`CREATE TABLE IF NOT EXISTS sonicos_seen_stickers (
 			group_jid TEXT NOT NULL,
 			message_id TEXT NOT NULL,
@@ -638,6 +646,181 @@ func (s *SQLStore) IsGroupMessageRestricted(ctx context.Context, groupJID string
 		return false, fmt.Errorf("check group message restriction: %w", err)
 	}
 	return true, nil
+}
+
+func normalizeLinkBlacklistJIDs(userJIDs []string) ([]string, error) {
+	users := make([]string, 0, len(userJIDs))
+	seen := make(map[string]struct{}, len(userJIDs))
+	for _, jid := range userJIDs {
+		jid = strings.ToLower(strings.TrimSpace(jid))
+		user, server, ok := strings.Cut(jid, "@")
+		if !ok || user == "" || server == "" {
+			continue
+		}
+		switch server {
+		case "s.whatsapp.net", "lid", "c.us":
+		default:
+			continue
+		}
+		if device := strings.IndexByte(user, ':'); device >= 0 {
+			user = user[:device]
+		}
+		jid = user + "@" + server
+		if _, ok := seen[jid]; ok {
+			continue
+		}
+		seen[jid] = struct{}{}
+		users = append(users, jid)
+	}
+	if len(users) == 0 {
+		return nil, errors.New("at least one valid user JID is required")
+	}
+	return users, nil
+}
+
+func (s *SQLStore) AddLinkBlacklist(ctx context.Context, groupJID string, userJIDs []string, addedBy string) error {
+	groupJID = strings.ToLower(strings.TrimSpace(groupJID))
+	if groupJID == "" {
+		return errors.New("group JID is required")
+	}
+	users, err := normalizeLinkBlacklistJIDs(userJIDs)
+	if err != nil {
+		return err
+	}
+
+	now := time.Now().Unix()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin link blacklist update: %w", err)
+	}
+	defer tx.Rollback()
+
+	canonical := users[0]
+	placeholders := strings.TrimRight(strings.Repeat("?,", len(users)), ",")
+	mergeArgs := make([]any, 0, len(users)*2+2)
+	mergeArgs = append(mergeArgs, canonical, groupJID)
+	for _, userJID := range users {
+		mergeArgs = append(mergeArgs, userJID)
+	}
+	for _, userJID := range users {
+		mergeArgs = append(mergeArgs, userJID)
+	}
+	mergeQuery := fmt.Sprintf(`
+		UPDATE sonicos_link_blacklist SET canonical_jid = ?
+		WHERE group_jid = ? AND (user_jid IN (%s) OR canonical_jid IN (%s))
+	`, placeholders, placeholders)
+	if _, err := tx.ExecContext(ctx, s.rebind(mergeQuery), mergeArgs...); err != nil {
+		return fmt.Errorf("merge link blacklist aliases: %w", err)
+	}
+	for _, userJID := range users {
+		if _, err := tx.ExecContext(ctx, s.rebind(`
+			INSERT INTO sonicos_link_blacklist (group_jid, user_jid, canonical_jid, added_by, added_at)
+			VALUES (?, ?, ?, ?, ?)
+			ON CONFLICT (group_jid, user_jid) DO UPDATE SET canonical_jid = excluded.canonical_jid
+		`), groupJID, userJID, canonical, addedBy, now); err != nil {
+			return fmt.Errorf("add %s to link blacklist: %w", userJID, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit link blacklist update: %w", err)
+	}
+	return nil
+}
+
+func (s *SQLStore) IsLinkBlacklisted(ctx context.Context, groupJID string, userJIDs []string) (bool, error) {
+	groupJID = strings.ToLower(strings.TrimSpace(groupJID))
+	if groupJID == "" || len(userJIDs) == 0 {
+		return false, nil
+	}
+	users, err := normalizeLinkBlacklistJIDs(userJIDs)
+	if err != nil {
+		return false, err
+	}
+
+	placeholders := strings.TrimRight(strings.Repeat("?,", len(users)), ",")
+	args := make([]any, 0, len(users)+1)
+	args = append(args, groupJID)
+	for _, userJID := range users {
+		args = append(args, userJID)
+	}
+	query := fmt.Sprintf(`
+		SELECT 1 FROM sonicos_link_blacklist
+		WHERE group_jid = ? AND user_jid IN (%s) LIMIT 1
+	`, placeholders)
+	var exists int
+	err = s.db.QueryRowContext(ctx, s.rebind(query), args...).Scan(&exists)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("check link blacklist: %w", err)
+	}
+	return true, nil
+}
+
+func (s *SQLStore) RemoveLinkBlacklist(ctx context.Context, groupJID string, userJIDs []string) (bool, error) {
+	groupJID = strings.ToLower(strings.TrimSpace(groupJID))
+	if groupJID == "" {
+		return false, errors.New("group JID is required")
+	}
+	users, err := normalizeLinkBlacklistJIDs(userJIDs)
+	if err != nil {
+		return false, err
+	}
+
+	placeholders := strings.TrimRight(strings.Repeat("?,", len(users)), ",")
+	args := make([]any, 0, len(users)*2+1)
+	args = append(args, groupJID)
+	for _, userJID := range users {
+		args = append(args, userJID)
+	}
+	for _, userJID := range users {
+		args = append(args, userJID)
+	}
+	query := fmt.Sprintf(`
+		DELETE FROM sonicos_link_blacklist
+		WHERE group_jid = ? AND (user_jid IN (%s) OR canonical_jid IN (%s))
+	`, placeholders, placeholders)
+	result, err := s.db.ExecContext(ctx, s.rebind(query), args...)
+	if err != nil {
+		return false, fmt.Errorf("remove link blacklist entry: %w", err)
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("count removed link blacklist entries: %w", err)
+	}
+	return affected > 0, nil
+}
+
+func (s *SQLStore) ListLinkBlacklist(ctx context.Context, groupJID string) ([]command.LinkBlacklistEntry, error) {
+	groupJID = strings.ToLower(strings.TrimSpace(groupJID))
+	if groupJID == "" {
+		return nil, errors.New("group JID is required")
+	}
+	rows, err := s.db.QueryContext(ctx, s.rebind(`
+		SELECT canonical_jid, MIN(added_by), MIN(added_at)
+		FROM sonicos_link_blacklist
+		WHERE group_jid = ?
+		GROUP BY canonical_jid
+		ORDER BY canonical_jid
+	`), groupJID)
+	if err != nil {
+		return nil, fmt.Errorf("list link blacklist: %w", err)
+	}
+	defer rows.Close()
+
+	entries := make([]command.LinkBlacklistEntry, 0)
+	for rows.Next() {
+		var entry command.LinkBlacklistEntry
+		if err := rows.Scan(&entry.UserJID, &entry.AddedBy, &entry.AddedAt); err != nil {
+			return nil, fmt.Errorf("scan link blacklist entry: %w", err)
+		}
+		entries = append(entries, entry)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("read link blacklist entries: %w", err)
+	}
+	return entries, nil
 }
 
 func seenCacheKey(groupJID, messageID string) string {

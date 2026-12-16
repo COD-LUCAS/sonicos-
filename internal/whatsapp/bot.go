@@ -577,6 +577,23 @@ func (b *Bot) handleEvent(ctx context.Context) whatsmeow.EventHandler {
 			if evt != nil && b.groups != nil {
 				b.groups.Invalidate(evt.JID.String())
 			}
+			if evt != nil && len(evt.Join) > 0 && b.moderation != nil && b.groups != nil {
+				go func(groupEvt *events.GroupInfo) {
+					wctx, cancel := context.WithTimeout(ctx, 45*time.Second)
+					defer cancel()
+					if err := enforceLinkBlacklistJoiners(
+						wctx,
+						groupEvt.JID.ToNonAD().String(),
+						groupJoinerJIDs(groupEvt),
+						b.moderation,
+						b.groups,
+						b.logger,
+						b.botJIDs(),
+					); err != nil && b.logger != nil {
+						b.logger.Error("enforce link blacklist on group join", "group", groupEvt.JID.String(), "error", err)
+					}
+				}(evt)
+			}
 			if evt != nil && (len(evt.Join) > 0 || len(evt.Leave) > 0 || len(evt.Promote) > 0 || len(evt.Demote) > 0) && b.welcomeService != nil {
 				if reason, ignore := b.shouldIgnoreGroupChange(evt); ignore {
 					if b.logger != nil {
@@ -844,6 +861,127 @@ func (b *Bot) botJIDs() []string {
 		jids = append(jids, lid.ToNonAD().String())
 	}
 	return jids
+}
+
+func groupJoinerJIDs(evt *events.GroupInfo) []string {
+	if evt == nil {
+		return nil
+	}
+	jids := make([]string, 0, len(evt.Join))
+	for _, joined := range evt.Join {
+		jid := joined.ToNonAD().String()
+		if jid != "" {
+			jids = append(jids, jid)
+		}
+	}
+	return jids
+}
+
+func enforceLinkBlacklistJoiners(
+	ctx context.Context,
+	groupJID string,
+	joinerJIDs []string,
+	store command.ModerationStore,
+	groups command.GroupService,
+	logger *slog.Logger,
+	botJIDs []string,
+) error {
+	if strings.TrimSpace(groupJID) == "" || len(joinerJIDs) == 0 || store == nil || groups == nil {
+		return nil
+	}
+	info, err := groups.GetInfo(ctx, groupJID)
+	if err != nil {
+		return fmt.Errorf("fetch group info: %w", err)
+	}
+
+	removals := make([]string, 0, len(joinerJIDs))
+	seen := make(map[string]struct{}, len(joinerJIDs))
+	for _, joiner := range joinerJIDs {
+		aliases, removalJID := groupLinkBlacklistParticipant(info, joiner)
+		blacklisted, err := store.IsLinkBlacklisted(ctx, groupJID, aliases)
+		if err != nil {
+			if logger != nil {
+				logger.Error("check joining member against link blacklist", "group", groupJID, "jid", joiner, "error", err)
+			}
+			continue
+		}
+		if !blacklisted || removalJID == "" {
+			continue
+		}
+		normalized := normalizeMessageJID(removalJID)
+		if _, duplicate := seen[normalized]; duplicate {
+			continue
+		}
+		seen[normalized] = struct{}{}
+		removals = append(removals, removalJID)
+	}
+	if len(removals) == 0 {
+		return nil
+	}
+	if !groupBotIsAdmin(info, botJIDs) {
+		if logger != nil {
+			logger.Warn("cannot remove blacklisted group joiner because bot is not an administrator", "group", groupJID, "members", removals)
+		}
+		return nil
+	}
+	if err := groups.UpdateParticipants(ctx, groupJID, removals, command.ParticipantRemove); err != nil {
+		return fmt.Errorf("remove blacklisted joining members: %w", err)
+	}
+	if logger != nil {
+		logger.Info("removed blacklisted group joiner", "group", groupJID, "members", removals)
+	}
+	return nil
+}
+
+func groupLinkBlacklistParticipant(info command.GroupInfo, target string) ([]string, string) {
+	target = normalizeMessageJID(target)
+	for _, participant := range info.Participants {
+		aliases := make([]string, 0, 3)
+		matches := false
+		for _, raw := range []string{participant.JID, participant.LID, participant.PhoneNumber} {
+			jid := normalizeMessageJID(raw)
+			if jid == "" {
+				continue
+			}
+			aliases = appendUniqueString(aliases, jid)
+			if jid == target {
+				matches = true
+			}
+		}
+		if matches {
+			removalJID := participant.JID
+			if strings.TrimSpace(removalJID) == "" {
+				removalJID = target
+			}
+			return aliases, removalJID
+		}
+	}
+	return []string{target}, target
+}
+
+func appendUniqueString(values []string, value string) []string {
+	for _, existing := range values {
+		if existing == value {
+			return values
+		}
+	}
+	return append(values, value)
+}
+
+func groupBotIsAdmin(info command.GroupInfo, botJIDs []string) bool {
+	candidates := append([]string(nil), botJIDs...)
+	candidates = append(candidates, info.BotJID, info.BotLID)
+	for _, participant := range info.Participants {
+		if !participant.IsAdmin && !participant.IsSuperAdmin {
+			continue
+		}
+		for _, jid := range []string{participant.JID, participant.LID, participant.PhoneNumber} {
+			if jidInList(jid, candidates) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func enforceRestrictedMessage(

@@ -90,7 +90,7 @@ func init() {
 		{
 			Name:        "antilink",
 			Category:    "Group (Admins)",
-			Description: "Block or warn links: on|off|status, mode warn|delete|kick, allow|block <domains>",
+			Description: "Moderate links and manage the group link blacklist",
 			Handler:     antiLinkCmd,
 		},
 		{
@@ -195,6 +195,18 @@ func watchBannedStickers(ctx context.Context, msg command.Message, reply command
 		}
 	}
 
+	if !msg.IsGroupStatus && msg.Text != "" && countRecognizedLinks(msg.Text) > 0 {
+		userJIDs := linkBlacklistJIDs(msg)
+		if len(userJIDs) > 0 {
+			blacklisted, err := msg.ModerationStore.IsLinkBlacklisted(ctx, msg.Chat, userJIDs)
+			if err != nil {
+				slog.Error("check group link blacklist", "chat", msg.Chat, "sender", msg.Sender, "error", err)
+			} else if blacklisted {
+				return kickLinkBlacklistMember(ctx, msg, reply, "is on this group's link blacklist and was removed.")
+			}
+		}
+	}
+
 	shields, err := msg.ModerationStore.GetShields(ctx, msg.Chat)
 	if err != nil {
 		slog.Warn("load group shields", "chat", msg.Chat, "error", err)
@@ -253,6 +265,17 @@ func watchBannedStickers(ctx context.Context, msg command.Message, reply command
 	}
 
 	if shields.AntiLink && msg.Text != "" {
+		if !msg.IsGroupStatus && countRecognizedLinks(msg.Text) >= 3 {
+			userJIDs := linkBlacklistJIDs(msg)
+			if len(userJIDs) == 0 {
+				return reply(ctx, command.Reply{Text: "I couldn't verify the sender's WhatsApp ID, so the link blacklist was not changed."})
+			}
+			if err := msg.ModerationStore.AddLinkBlacklist(ctx, msg.Chat, userJIDs, "auto:3-links"); err != nil {
+				slog.Error("persist automatic link blacklist", "chat", msg.Chat, "sender", msg.Sender, "error", err)
+				return kickLinkBlacklistMember(ctx, msg, reply, "sent at least three links. The removal was attempted, but the blacklist could not be saved; check the bot logs.")
+			}
+			return kickLinkBlacklistMember(ctx, msg, reply, "sent at least three links, was blacklisted, and was removed.")
+		}
 		if blocked, matched := shouldBlockLink(msg.Text, shields); blocked {
 			reason := "sent a blocked link"
 			if matched != "" {
@@ -295,6 +318,7 @@ func watchBannedStickers(ctx context.Context, msg command.Message, reply command
 			}
 			return nil
 		}
+
 	}
 
 	if shields.AntiSpam {
@@ -318,6 +342,60 @@ func watchBannedStickers(ctx context.Context, msg command.Message, reply command
 	}
 
 	return nil
+}
+
+func countRecognizedLinks(text string) int {
+	return len(groupLinkRe.FindAllStringIndex(text, -1))
+}
+
+func linkBlacklistJIDs(msg command.Message) []string {
+	candidates := []string{msg.SenderAlt, msg.Sender}
+	seen := make(map[string]struct{}, len(candidates))
+	jids := make([]string, 0, len(candidates))
+	for _, server := range []string{"s.whatsapp.net", "lid", "c.us"} {
+		for _, candidate := range candidates {
+			jid := normalizeRestrictJID(candidate)
+			if jid == "" || !strings.HasSuffix(jid, "@"+server) {
+				continue
+			}
+			if _, duplicate := seen[jid]; duplicate {
+				continue
+			}
+			seen[jid] = struct{}{}
+			jids = append(jids, jid)
+		}
+	}
+	return jids
+}
+
+func kickLinkBlacklistMember(ctx context.Context, msg command.Message, reply command.ReplyFunc, notice string) error {
+	if msg.GroupService == nil {
+		return reply(ctx, command.Reply{Text: "I can't remove the blacklisted member because group administration is unavailable."})
+	}
+	info, err := msg.GroupService.GetInfo(ctx, msg.Chat)
+	if err != nil {
+		slog.Error("fetch group info for link blacklist enforcement", "chat", msg.Chat, "sender", msg.Sender, "error", err)
+		return reply(ctx, command.Reply{Text: "I couldn't verify group permissions, so I couldn't remove the blacklisted member."})
+	}
+	if !isBotAdmin(info) {
+		return reply(ctx, command.Reply{Text: "I need to be a group administrator to remove blacklisted link senders."})
+	}
+	if strings.TrimSpace(msg.Sender) == "" {
+		return reply(ctx, command.Reply{Text: "I couldn't verify the sender's WhatsApp ID, so I couldn't remove them."})
+	}
+	if msg.ID != "" {
+		if err := msg.GroupService.RevokeMessage(ctx, msg.Chat, msg.Sender, msg.ID); err != nil {
+			slog.Warn("revoke message from blacklisted link sender", "chat", msg.Chat, "message_id", msg.ID, "error", err)
+		}
+	}
+	if err := msg.GroupService.UpdateParticipants(ctx, msg.Chat, []string{msg.Sender}, command.ParticipantRemove); err != nil {
+		slog.Error("remove blacklisted link sender", "chat", msg.Chat, "sender", msg.Sender, "error", err)
+		return reply(ctx, command.Reply{Text: "I couldn't remove the blacklisted member. Please check my administrator permissions."})
+	}
+	return reply(ctx, command.Reply{
+		Text:     fmt.Sprintf("🚫 @%s %s", jidUser(msg.Sender), notice),
+		Mentions: []string{msg.Sender},
+	})
 }
 
 func handleBlacklistedStickerMatch(ctx context.Context, msg command.Message, entry command.BannedSticker, reply command.ReplyFunc) error {
@@ -973,17 +1051,29 @@ func antiLoudCmd(ctx context.Context, msg command.Message, args []string, reply 
 }
 
 func antiLinkCmd(ctx context.Context, msg command.Message, args []string, reply command.ReplyFunc) error {
-	if _, ok, err := requireGroupAdmin(ctx, msg, reply, false); !ok || err != nil {
+	info, ok, err := requireGroupAdmin(ctx, msg, reply, false)
+	if !ok || err != nil {
 		return err
 	}
 	if msg.ModerationStore == nil {
 		return reply(ctx, command.Reply{Text: "Moderation storage is unavailable right now."})
 	}
+	p := botPrefix()
+	if len(args) > 0 {
+		switch strings.ToLower(strings.TrimSpace(args[0])) {
+		case "unblacklist":
+			return unblacklistLinkMember(ctx, msg, info, args[1:], reply)
+		case "blacklist", "blacklist-list", "blacklistlist", "list":
+			if len(args) > 1 && !strings.EqualFold(strings.TrimSpace(args[1]), "list") {
+				return reply(ctx, command.Reply{Text: fmt.Sprintf("Usage: `%santilink blacklist list`", p)})
+			}
+			return listLinkBlacklist(ctx, msg, reply)
+		}
+	}
 	shields, err := msg.ModerationStore.GetShields(ctx, msg.Chat)
 	if err != nil {
 		return reply(ctx, command.Reply{Text: "Couldn't load anti-link settings."})
 	}
-	p := botPrefix()
 	if len(args) == 0 || strings.EqualFold(args[0], "status") {
 		allowStr := "_none_"
 		if len(shields.AntiLinkAllow) > 0 {
@@ -1002,9 +1092,12 @@ func antiLinkCmd(ctx context.Context, msg command.Message, args []string, reply 
 					"• `%santilink on|off`\n"+
 					"• `%santilink mode warn|delete|kick`\n"+
 					"• `%santilink allow <domains|clear>`\n"+
-					"• `%santilink block <domains|clear>`",
+					"• `%santilink block <domains|clear>`\n"+
+					"• `%santilink blacklist list`\n"+
+					"• `%santilink unblacklist @member` _(or reply; kicked members may use their phone number)_\n"+
+					"> With Anti-Link ON, three recognized links in one message automatically blacklist and remove a non-admin member.",
 				boolLabel(shields.AntiLink, "ON", "OFF"), shields.AntiLinkMode,
-				allowStr, blockStr, p, p, p, p,
+				allowStr, blockStr, p, p, p, p, p, p,
 			),
 		})
 	}
@@ -1040,6 +1133,110 @@ func antiLinkCmd(ctx context.Context, msg command.Message, args []string, reply 
 	default:
 		return reply(ctx, command.Reply{Text: fmt.Sprintf("Usage: `%santilink <on|off|status|mode|allow|block>`", p)})
 	}
+}
+
+func unblacklistLinkMember(ctx context.Context, msg command.Message, info command.GroupInfo, args []string, reply command.ReplyFunc) error {
+	p := botPrefix()
+	targetJIDs, ok := resolveLinkBlacklistTarget(msg, info, args)
+	if !ok {
+		return reply(ctx, command.Reply{Text: fmt.Sprintf(
+			"Usage: `%santilink unblacklist @member` or reply to their message. For members who have already left, use their phone number or WhatsApp JID.",
+			p,
+		)})
+	}
+	removed, err := msg.ModerationStore.RemoveLinkBlacklist(ctx, msg.Chat, targetJIDs)
+	if err != nil {
+		slog.Error("remove group link blacklist entry", "chat", msg.Chat, "target", targetJIDs, "error", err)
+		return reply(ctx, command.Reply{Text: "Couldn't remove that member from the link blacklist."})
+	}
+	if !removed {
+		return reply(ctx, command.Reply{Text: "That member is not on this group's link blacklist."})
+	}
+	return reply(ctx, command.Reply{Text: "Removed the member from this group's link blacklist."})
+}
+
+func resolveLinkBlacklistTarget(msg command.Message, info command.GroupInfo, args []string) ([]string, bool) {
+	var target string
+	switch {
+	case len(msg.MentionedJIDs) > 0:
+		if len(msg.MentionedJIDs) != 1 {
+			return nil, false
+		}
+		target = normalizeRestrictJID(msg.MentionedJIDs[0])
+		if !validLinkBlacklistJID(target) {
+			return nil, false
+		}
+	case strings.TrimSpace(msg.QuotedMessageID) != "" || strings.TrimSpace(msg.QuotedSender) != "":
+		if strings.TrimSpace(msg.QuotedMessageID) == "" {
+			return nil, false
+		}
+		target = normalizeRestrictJID(msg.QuotedSender)
+		if !validLinkBlacklistJID(target) {
+			return nil, false
+		}
+	default:
+		if len(args) != 1 {
+			return nil, false
+		}
+		raw := strings.TrimSpace(args[0])
+		if strings.Contains(raw, "@") {
+			target = normalizeRestrictJID(raw)
+			if !validLinkBlacklistJID(target) {
+				return nil, false
+			}
+		} else {
+			number := strings.TrimPrefix(raw, "+")
+			if len(number) < 5 || len(number) > 15 {
+				return nil, false
+			}
+			for _, digit := range number {
+				if digit < '0' || digit > '9' {
+					return nil, false
+				}
+			}
+			target = number + "@s.whatsapp.net"
+		}
+	}
+
+	for _, participant := range info.Participants {
+		if participantHasJID(participant, target) {
+			aliases := participantJIDs(participant)
+			if len(aliases) > 0 {
+				return aliases, true
+			}
+		}
+	}
+	return []string{target}, true
+}
+
+func validLinkBlacklistJID(jid string) bool {
+	return strings.HasSuffix(jid, "@s.whatsapp.net") ||
+		strings.HasSuffix(jid, "@lid") ||
+		strings.HasSuffix(jid, "@c.us")
+}
+
+func listLinkBlacklist(ctx context.Context, msg command.Message, reply command.ReplyFunc) error {
+	entries, err := msg.ModerationStore.ListLinkBlacklist(ctx, msg.Chat)
+	if err != nil {
+		slog.Error("list group link blacklist", "chat", msg.Chat, "error", err)
+		return reply(ctx, command.Reply{Text: "Couldn't load this group's link blacklist."})
+	}
+	if len(entries) == 0 {
+		return reply(ctx, command.Reply{Text: "This group's link blacklist is empty."})
+	}
+	const maxShown = 50
+	shown := entries
+	if len(shown) > maxShown {
+		shown = shown[:maxShown]
+	}
+	lines := make([]string, 0, len(shown)+1)
+	for _, entry := range shown {
+		lines = append(lines, "• "+entry.UserJID)
+	}
+	if len(entries) > len(shown) {
+		lines = append(lines, fmt.Sprintf("…and %d more.", len(entries)-len(shown)))
+	}
+	return reply(ctx, command.Reply{Text: fmt.Sprintf("*Link blacklist (%d):*\n%s", len(entries), strings.Join(lines, "\n"))})
 }
 
 func updateDomainListShield(ctx context.Context, msg command.Message, field, label string, current, args []string, reply command.ReplyFunc, usage string) error {

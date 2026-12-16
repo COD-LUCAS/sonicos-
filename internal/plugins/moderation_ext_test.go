@@ -87,6 +87,23 @@ func TestShouldBlockLinkAndFindBlockedWord(t *testing.T) {
 	}
 }
 
+func TestCountRecognizedLinks(t *testing.T) {
+	tests := []struct {
+		text string
+		want int
+	}{
+		{text: "no links here", want: 0},
+		{text: "https://one.example", want: 1},
+		{text: "https://one.example www.two.example https://three.example/path", want: 3},
+		{text: "https://one.example,https://two.example,https://three.example", want: 3},
+	}
+	for _, tt := range tests {
+		if got := countRecognizedLinks(tt.text); got != tt.want {
+			t.Errorf("countRecognizedLinks(%q) = %d, want %d", tt.text, got, tt.want)
+		}
+	}
+}
+
 func TestExtendedShieldEnforcementModesAndWarnLimit(t *testing.T) {
 	t.Cleanup(owner.ResetForTest)
 	store := openAccessTestStore(t)
@@ -178,6 +195,289 @@ func TestExtendedShieldEnforcementModesAndWarnLimit(t *testing.T) {
 	_ = watchBannedStickers(ctx, mWord2, replyFn)
 	if len(grp.kicked) != 1 || grp.kicked[0] != memberBase.Sender {
 		t.Fatalf("expected member kicked at warnlimit=2, got %v", grp.kicked)
+	}
+}
+
+func TestAntiLinkThreeURLsBlacklistsAndRemovesSender(t *testing.T) {
+	t.Cleanup(owner.ResetForTest)
+	store := openAccessTestStore(t)
+	ctx := context.Background()
+	owner.SetMode("public")
+
+	groupJID := "1203630001@g.us"
+	sender := "15550007777@s.whatsapp.net"
+	grp := &fakeModGroupService{
+		info: command.GroupInfo{
+			JID:    groupJID,
+			BotJID: "15550000001@s.whatsapp.net",
+			Participants: []command.GroupParticipant{
+				{JID: "15550000001@s.whatsapp.net", IsAdmin: true},
+				{JID: sender},
+			},
+		},
+	}
+	if err := store.SetShield(ctx, groupJID, "anti_link", "1"); err != nil {
+		t.Fatalf("enable anti-link: %v", err)
+	}
+	msg := command.Message{
+		ID:              "flood-3-links",
+		Chat:            groupJID,
+		Sender:          sender,
+		Group:           true,
+		Text:            "https://one.example, https://two.example, https://three.example",
+		GroupService:    grp,
+		ModerationStore: store,
+	}
+	var replies []string
+	replyFn := func(_ context.Context, reply command.Reply) error {
+		replies = append(replies, reply.Text)
+		return nil
+	}
+	if err := watchBannedStickers(ctx, msg, replyFn); err != nil {
+		t.Fatalf("watchBannedStickers: %v", err)
+	}
+	if len(grp.kicked) != 1 || grp.kicked[0] != sender {
+		t.Fatalf("expected only sender kicked, got %v", grp.kicked)
+	}
+	if len(grp.revoked) != 1 || grp.revoked[0] != msg.ID {
+		t.Fatalf("expected offending message revoked, got %v", grp.revoked)
+	}
+	blacklisted, err := store.IsLinkBlacklisted(ctx, groupJID, []string{sender})
+	if err != nil || !blacklisted {
+		t.Fatalf("expected sender to be persistently blacklisted, got blacklisted=%v err=%v", blacklisted, err)
+	}
+	if strikes, err := store.GetStrikes(ctx, groupJID, jidUser(sender)); err != nil || strikes != 0 {
+		t.Fatalf("link flood should not use warning strikes: strikes=%d err=%v", strikes, err)
+	}
+	if len(replies) == 0 || !strings.Contains(replies[len(replies)-1], "blacklisted") {
+		t.Fatalf("expected blacklist confirmation reply, got %v", replies)
+	}
+}
+
+func TestBlacklistedSenderIsRemovedForOneLinkEvenWhenAntiLinkIsOff(t *testing.T) {
+	t.Cleanup(owner.ResetForTest)
+	store := openAccessTestStore(t)
+	ctx := context.Background()
+	owner.SetMode("public")
+
+	groupJID := "1203630001@g.us"
+	sender := "15550007777@s.whatsapp.net"
+	if err := store.AddLinkBlacklist(ctx, groupJID, []string{sender}, "admin"); err != nil {
+		t.Fatalf("AddLinkBlacklist: %v", err)
+	}
+	grp := &fakeModGroupService{
+		info: command.GroupInfo{
+			JID:    groupJID,
+			BotJID: "15550000001@s.whatsapp.net",
+			Participants: []command.GroupParticipant{
+				{JID: "15550000001@s.whatsapp.net", IsAdmin: true},
+				{JID: sender},
+			},
+		},
+	}
+	var replies []string
+	replyFn := func(_ context.Context, reply command.Reply) error {
+		replies = append(replies, reply.Text)
+		return nil
+	}
+	msg := command.Message{
+		ID:              "blacklisted-one-link",
+		Chat:            groupJID,
+		Sender:          sender,
+		Group:           true,
+		Text:            "https://one.example",
+		GroupService:    grp,
+		ModerationStore: store,
+	}
+	if err := watchBannedStickers(ctx, msg, replyFn); err != nil {
+		t.Fatalf("watchBannedStickers: %v", err)
+	}
+	if len(grp.kicked) != 1 || grp.kicked[0] != sender {
+		t.Fatalf("expected blacklisted sender kicked with anti-link disabled, got %v", grp.kicked)
+	}
+	if len(grp.revoked) != 1 || grp.revoked[0] != msg.ID {
+		t.Fatalf("expected one-link message revoked, got %v", grp.revoked)
+	}
+
+	other := msg
+	other.ID = "other-user-link"
+	other.Sender = "15550006666@s.whatsapp.net"
+	other.Text = "https://one.example"
+	if err := watchBannedStickers(ctx, other, replyFn); err != nil {
+		t.Fatalf("watch other sender: %v", err)
+	}
+	if len(grp.kicked) != 1 || len(grp.revoked) != 1 {
+		t.Fatalf("unblacklisted sender was affected: kicked=%v revoked=%v", grp.kicked, grp.revoked)
+	}
+}
+
+func TestTwoLinksDoNotTriggerAutomaticBlacklist(t *testing.T) {
+	t.Cleanup(owner.ResetForTest)
+	store := openAccessTestStore(t)
+	ctx := context.Background()
+	owner.SetMode("public")
+	groupJID := "1203630001@g.us"
+	sender := "15550007777@s.whatsapp.net"
+	if err := store.SetShield(ctx, groupJID, "anti_link", "1"); err != nil {
+		t.Fatalf("enable anti-link: %v", err)
+	}
+	if err := store.SetShield(ctx, groupJID, "anti_link_mode", "delete"); err != nil {
+		t.Fatalf("set anti-link delete mode: %v", err)
+	}
+	grp := &fakeModGroupService{
+		info: command.GroupInfo{
+			JID:    groupJID,
+			BotJID: "15550000001@s.whatsapp.net",
+			Participants: []command.GroupParticipant{
+				{JID: "15550000001@s.whatsapp.net", IsAdmin: true},
+				{JID: sender},
+			},
+		},
+	}
+	msg := command.Message{
+		ID:              "two-links",
+		Chat:            groupJID,
+		Sender:          sender,
+		Group:           true,
+		Text:            "https://one.example https://two.example",
+		GroupService:    grp,
+		ModerationStore: store,
+	}
+	replyFn := func(context.Context, command.Reply) error { return nil }
+	if err := watchBannedStickers(ctx, msg, replyFn); err != nil {
+		t.Fatalf("watchBannedStickers: %v", err)
+	}
+	blacklisted, err := store.IsLinkBlacklisted(ctx, groupJID, []string{sender})
+	if err != nil || blacklisted {
+		t.Fatalf("two links triggered automatic blacklist: blacklisted=%v err=%v", blacklisted, err)
+	}
+	if len(grp.kicked) != 0 || len(grp.revoked) != 1 || grp.revoked[0] != msg.ID {
+		t.Fatalf("two links should use regular anti-link delete mode, kicked=%v revoked=%v", grp.kicked, grp.revoked)
+	}
+}
+
+func TestBlacklistedSenderIsNotKickedWithoutBotAdmin(t *testing.T) {
+	t.Cleanup(owner.ResetForTest)
+	store := openAccessTestStore(t)
+	ctx := context.Background()
+	owner.SetMode("public")
+	groupJID := "1203630001@g.us"
+	sender := "15550007777@s.whatsapp.net"
+	if err := store.AddLinkBlacklist(ctx, groupJID, []string{sender}, "admin"); err != nil {
+		t.Fatalf("AddLinkBlacklist: %v", err)
+	}
+	grp := &fakeModGroupService{
+		info: command.GroupInfo{
+			JID: groupJID,
+			Participants: []command.GroupParticipant{
+				{JID: "15550000001@s.whatsapp.net"},
+				{JID: sender},
+			},
+		},
+	}
+	var replyText string
+	replyFn := func(_ context.Context, reply command.Reply) error {
+		replyText = reply.Text
+		return nil
+	}
+	msg := command.Message{
+		ID:              "blacklisted-no-bot-admin",
+		Chat:            groupJID,
+		Sender:          sender,
+		Group:           true,
+		Text:            "https://one.example",
+		GroupService:    grp,
+		ModerationStore: store,
+	}
+	if err := watchBannedStickers(ctx, msg, replyFn); err != nil {
+		t.Fatalf("watchBannedStickers: %v", err)
+	}
+	if len(grp.kicked) != 0 || len(grp.revoked) != 0 {
+		t.Fatalf("message was moderated without bot admin permission: kicked=%v revoked=%v", grp.kicked, grp.revoked)
+	}
+	if !strings.Contains(replyText, "administrator") {
+		t.Fatalf("expected bot administrator permission notice, got %q", replyText)
+	}
+}
+
+func TestUnblacklistKickedMemberByValidatedPhoneNumber(t *testing.T) {
+	t.Cleanup(owner.ResetForTest)
+	store := openAccessTestStore(t)
+	ctx := context.Background()
+	owner.SetMode("public")
+	groupJID := "1203630001@g.us"
+	target := "15550007777@s.whatsapp.net"
+	if err := store.AddLinkBlacklist(ctx, groupJID, []string{target, "alice-lid@lid"}, "auto"); err != nil {
+		t.Fatalf("AddLinkBlacklist: %v", err)
+	}
+	adminMsg := command.Message{
+		Chat:   groupJID,
+		Sender: "15550008888@s.whatsapp.net",
+		Group:  true,
+		GroupService: &fakeModGroupService{info: command.GroupInfo{
+			JID:    groupJID,
+			BotJID: "15550000001@s.whatsapp.net",
+			Participants: []command.GroupParticipant{
+				{JID: "15550000001@s.whatsapp.net", IsAdmin: true},
+				{JID: "15550008888@s.whatsapp.net", IsAdmin: true},
+			},
+		}},
+		ModerationStore: store,
+	}
+	var replyText string
+	replyFn := func(_ context.Context, reply command.Reply) error {
+		replyText = reply.Text
+		return nil
+	}
+	if err := antiLinkCmd(ctx, adminMsg, []string{"unblacklist", "15550007777"}, replyFn); err != nil {
+		t.Fatalf("antiLinkCmd unblacklist: %v", err)
+	}
+	blacklisted, err := store.IsLinkBlacklisted(ctx, groupJID, []string{target, "alice-lid@lid"})
+	if err != nil || blacklisted {
+		t.Fatalf("expected all aliases removed, got blacklisted=%v err=%v", blacklisted, err)
+	}
+	if !strings.Contains(replyText, "Removed") {
+		t.Fatalf("expected successful removal reply, got %q", replyText)
+	}
+}
+
+func TestNonAdminCannotUnblacklistMember(t *testing.T) {
+	t.Cleanup(owner.ResetForTest)
+	store := openAccessTestStore(t)
+	ctx := context.Background()
+	owner.SetMode("public")
+	groupJID := "1203630001@g.us"
+	target := "15550007777@s.whatsapp.net"
+	if err := store.AddLinkBlacklist(ctx, groupJID, []string{target}, "auto"); err != nil {
+		t.Fatalf("AddLinkBlacklist: %v", err)
+	}
+	msg := command.Message{
+		Chat:   groupJID,
+		Sender: "15550006666@s.whatsapp.net",
+		Group:  true,
+		GroupService: &fakeModGroupService{info: command.GroupInfo{
+			JID: groupJID,
+			Participants: []command.GroupParticipant{
+				{JID: "15550006666@s.whatsapp.net"},
+				{JID: target},
+			},
+		}},
+		ModerationStore: store,
+	}
+	replyText := ""
+	replyFn := func(_ context.Context, reply command.Reply) error {
+		replyText = reply.Text
+		return nil
+	}
+	if err := antiLinkCmd(ctx, msg, []string{"unblacklist", "15550007777"}, replyFn); err != nil {
+		t.Fatalf("antiLinkCmd: %v", err)
+	}
+	blacklisted, err := store.IsLinkBlacklisted(ctx, groupJID, []string{target})
+	if err != nil || !blacklisted {
+		t.Fatalf("non-admin cleared the blacklist: blacklisted=%v err=%v", blacklisted, err)
+	}
+	if !strings.Contains(replyText, "Only group admins") {
+		t.Fatalf("expected admin denial, got %q", replyText)
 	}
 }
 

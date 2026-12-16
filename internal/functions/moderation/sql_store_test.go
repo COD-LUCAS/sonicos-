@@ -154,6 +154,68 @@ func TestSQLStoreGroupMessageRestrictionsPersistAndStayScoped(t *testing.T) {
 	}
 }
 
+func TestSQLStoreLinkBlacklistPersistsAndStaysScoped(t *testing.T) {
+	ctx := context.Background()
+	store := openTestSQLStore(t)
+	groupA := "1203630001@g.us"
+	groupB := "1203630002@g.us"
+	alicePN := "15551234567@s.whatsapp.net"
+	aliceLID := "alice-lid@lid"
+	bob := "15557654321@s.whatsapp.net"
+
+	if err := store.AddLinkBlacklist(ctx, groupA, []string{aliceLID}, "auto:3-links"); err != nil {
+		t.Fatalf("AddLinkBlacklist initial LID: %v", err)
+	}
+	if err := store.AddLinkBlacklist(ctx, groupA, []string{alicePN, aliceLID, alicePN}, "auto:3-links"); err != nil {
+		t.Fatalf("AddLinkBlacklist: %v", err)
+	}
+	assertBlacklisted := func(group string, users []string, want bool) {
+		t.Helper()
+		got, err := store.IsLinkBlacklisted(ctx, group, users)
+		if err != nil {
+			t.Fatalf("IsLinkBlacklisted(%s, %v): %v", group, users, err)
+		}
+		if got != want {
+			t.Errorf("IsLinkBlacklisted(%s, %v) = %v, want %v", group, users, got, want)
+		}
+	}
+	assertBlacklisted(groupA, []string{alicePN}, true)
+	assertBlacklisted(groupA, []string{aliceLID}, true)
+	assertBlacklisted(groupA, []string{bob}, false)
+	assertBlacklisted(groupB, []string{alicePN, aliceLID}, false)
+
+	entries, err := store.ListLinkBlacklist(ctx, groupA)
+	if err != nil || len(entries) != 1 || entries[0].UserJID != alicePN || entries[0].AddedBy != "auto:3-links" || entries[0].AddedAt == 0 {
+		t.Fatalf("unexpected link blacklist entries: %+v err=%v", entries, err)
+	}
+
+	restartedStore, err := NewSQLStore(ctx, store.db, "sqlite3")
+	if err != nil {
+		t.Fatalf("reopen SQL store: %v", err)
+	}
+	assertBlacklisted = func(group string, users []string, want bool) {
+		t.Helper()
+		got, err := restartedStore.IsLinkBlacklisted(ctx, group, users)
+		if err != nil {
+			t.Fatalf("restarted IsLinkBlacklisted(%s, %v): %v", group, users, err)
+		}
+		if got != want {
+			t.Errorf("restarted IsLinkBlacklisted(%s, %v) = %v, want %v", group, users, got, want)
+		}
+	}
+	assertBlacklisted(groupA, []string{aliceLID}, true)
+
+	removed, err := restartedStore.RemoveLinkBlacklist(ctx, groupA, []string{alicePN})
+	if err != nil || !removed {
+		t.Fatalf("RemoveLinkBlacklist got removed=%v err=%v", removed, err)
+	}
+	assertBlacklisted(groupA, []string{alicePN, aliceLID}, false)
+	entries, err = restartedStore.ListLinkBlacklist(ctx, groupA)
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("expected empty link blacklist after removal, got %+v err=%v", entries, err)
+	}
+}
+
 func TestSQLStoreActivityAndReminders(t *testing.T) {
 	ctx := context.Background()
 	store := openTestSQLStore(t)
