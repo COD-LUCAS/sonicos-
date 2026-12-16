@@ -99,6 +99,7 @@ var shortDesc = map[string]string{
 	"approve":          "Approve pending join requests",
 	"del":              "Delete quoted message",
 	"restrict":         "Automatically delete selected message types from one group member",
+	"unrestrict":       "Clear a member's message restrictions",
 	"demote":           "Demote admin to member",
 	"ephemeral":        "Set disappearing timer",
 	"goodbye":          "Farewell message & preview",

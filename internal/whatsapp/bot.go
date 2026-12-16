@@ -943,7 +943,7 @@ func isRestrictCommandMessage(message *waE2E.Message) bool {
 		return false
 	}
 	switch strings.ToLower(name) {
-	case "restrict", "limit", "restrictmsg":
+	case "restrict", "limit", "restrictmsg", "unrestrict":
 		return true
 	default:
 		return false

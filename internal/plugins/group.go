@@ -51,6 +51,7 @@ func init() {
 		{Name: "revokelink", Aliases: []string{"resetlink"}, Category: "Group (Admins)", Description: "Reset and show a new group invite link", Handler: resetInviteLink},
 		{Name: "goodbye", Aliases: []string{"farewell"}, Category: "Group (Admins)", Description: "Configure farewell messages: status, on, off, test, set, reset", Handler: setGoodbye},
 		{Name: "restrict", Aliases: []string{"limit", "restrictmsg"}, Category: "Group (Admins)", Description: "Automatically delete selected message types from one group member", Handler: deleteRestrictedCmd},
+		{Name: "unrestrict", Category: "Group (Admins)", Description: "Clear a member's message restrictions by mention or reply", Handler: unrestrictCmd},
 		{Name: "setdesc", Category: "Group (Admins)", Description: "Change the group description", Handler: setGroupDesc},
 		{Name: "setname", Category: "Group (Admins)", Description: "Change the group name", Handler: setGroupName},
 		{Name: "setpp", Category: "Group (Admins)", Description: "Set the group photo from an attached or quoted image", Handler: setGroupPhoto},

@@ -178,7 +178,7 @@ func TestEnforceRestrictedMessagesByGroupSenderAndType(t *testing.T) {
 	}
 }
 
-func TestEnforceRestrictedMessageSkipsRestrictCommandAndHandlesDeleteError(t *testing.T) {
+func TestEnforceRestrictedMessageSkipsRestrictionCommandsAndHandlesDeleteError(t *testing.T) {
 	group := "1203630099"
 	sender := "15551234567@s.whatsapp.net"
 	store := &restrictionCheckStore{rules: map[string]bool{
@@ -189,14 +189,16 @@ func TestEnforceRestrictedMessageSkipsRestrictCommandAndHandlesDeleteError(t *te
 	command.SetCurrentPrefix("!")
 	t.Cleanup(func() { command.SetCurrentPrefix(previous) })
 
-	commandEvent := makeRestrictionEvent(group, "15551234567", "restrict-command", &waE2E.Message{
-		Conversation: proto.String("!restrict text @someone"),
-	})
-	if enforceRestrictedMessage(context.Background(), commandEvent, store, groups, nil, nil) {
-		t.Fatal("restriction command message should not be deleted")
-	}
-	if len(groups.deleted) != 0 {
-		t.Fatalf("restriction command was revoked: %v", groups.deleted)
+	for _, text := range []string{"!restrict text @someone", "!unrestrict @someone"} {
+		commandEvent := makeRestrictionEvent(group, "15551234567", "command-"+text, &waE2E.Message{
+			Conversation: proto.String(text),
+		})
+		if enforceRestrictedMessage(context.Background(), commandEvent, store, groups, nil, nil) {
+			t.Fatalf("restriction management command %q should not be deleted", text)
+		}
+		if len(groups.deleted) != 0 {
+			t.Fatalf("restriction management command was revoked: %v", groups.deleted)
+		}
 	}
 
 	event := makeRestrictionEvent(group, "15551234567", "restricted-delete-error", &waE2E.Message{

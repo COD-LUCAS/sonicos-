@@ -278,3 +278,111 @@ func TestRestrictUsageUsesConfiguredPrefix(t *testing.T) {
 		t.Fatalf("usage does not use configured prefix: %q", got)
 	}
 }
+
+func TestUnrestrictCmdClearsMentionedTargetWithoutBotAdmin(t *testing.T) {
+	info := restrictTestGroupInfo()
+	info.Participants[2].IsAdmin = false
+	store := &restrictTestStore{sets: map[string][]string{
+		info.JID + "|15551234567@s.whatsapp.net": {"text", "video"},
+		info.JID + "|alice-lid@lid":              {"text", "video"},
+	}}
+	msg := command.Message{
+		Chat:            info.JID,
+		Sender:          info.Participants[0].JID,
+		Group:           true,
+		MentionedJIDs:   []string{"alice-lid@lid"},
+		GroupService:    &restrictTestGroupService{info: info},
+		ModerationStore: store,
+	}
+	var response command.Reply
+	if err := unrestrictCmd(context.Background(), msg, []string{"@Alice"}, func(_ context.Context, got command.Reply) error {
+		response = got
+		return nil
+	}); err != nil {
+		t.Fatalf("unrestrictCmd: %v", err)
+	}
+	for _, alias := range []string{"15551234567@s.whatsapp.net", "alice-lid@lid"} {
+		if got := store.sets[info.JID+"|"+alias]; len(got) != 0 {
+			t.Errorf("restrictions for %s remain: %v", alias, got)
+		}
+	}
+	if !strings.Contains(response.Text, "Cleared message restrictions") {
+		t.Fatalf("unexpected response: %q", response.Text)
+	}
+}
+
+func TestUnrestrictCmdClearsQuotedTarget(t *testing.T) {
+	info := restrictTestGroupInfo()
+	store := &restrictTestStore{sets: map[string][]string{
+		info.JID + "|15551234567@s.whatsapp.net": {"image", "document", "sticker"},
+		info.JID + "|alice-lid@lid":              {"image", "document", "sticker"},
+	}}
+	msg := command.Message{
+		Chat:            info.JID,
+		Sender:          info.Participants[0].JID,
+		Group:           true,
+		QuotedMessageID: "quoted-message",
+		QuotedSender:    "alice-lid@lid",
+		GroupService:    &restrictTestGroupService{info: info},
+		ModerationStore: store,
+	}
+	if err := unrestrictCmd(context.Background(), msg, nil, func(context.Context, command.Reply) error {
+		return nil
+	}); err != nil {
+		t.Fatalf("unrestrictCmd: %v", err)
+	}
+	for _, alias := range []string{"15551234567@s.whatsapp.net", "alice-lid@lid"} {
+		if got := store.sets[info.JID+"|"+alias]; len(got) != 0 {
+			t.Errorf("restrictions for %s remain: %v", alias, got)
+		}
+	}
+}
+
+func TestUnrestrictCmdRejectsNonAdminAndMissingTarget(t *testing.T) {
+	tests := []struct {
+		name        string
+		issuerAdmin bool
+		target      command.Message
+		want        string
+	}{
+		{name: "non-admin", issuerAdmin: false, target: command.Message{MentionedJIDs: []string{"alice-lid@lid"}}, want: "Only current group admins"},
+		{name: "missing target", issuerAdmin: true, want: "Mention one valid group member"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			info := restrictTestGroupInfo()
+			info.Participants[0].IsAdmin = tt.issuerAdmin
+			store := &restrictTestStore{sets: map[string][]string{
+				info.JID + "|15551234567@s.whatsapp.net": {"text"},
+			}}
+			msg := tt.target
+			msg.Chat = info.JID
+			msg.Sender = info.Participants[0].JID
+			msg.Group = true
+			msg.GroupService = &restrictTestGroupService{info: info}
+			msg.ModerationStore = store
+			var response command.Reply
+			if err := unrestrictCmd(context.Background(), msg, nil, func(_ context.Context, got command.Reply) error {
+				response = got
+				return nil
+			}); err != nil {
+				t.Fatalf("unrestrictCmd: %v", err)
+			}
+			if !strings.Contains(response.Text, tt.want) {
+				t.Fatalf("response %q does not contain %q", response.Text, tt.want)
+			}
+			if len(store.sets[info.JID+"|15551234567@s.whatsapp.net"]) == 0 && tt.issuerAdmin {
+				t.Fatal("restriction was unexpectedly cleared without a valid target")
+			}
+		})
+	}
+}
+
+func TestUnrestrictUsageUsesConfiguredPrefix(t *testing.T) {
+	previous := command.CurrentPrefix()
+	command.SetCurrentPrefix("#")
+	t.Cleanup(func() { command.SetCurrentPrefix(previous) })
+	if got := unrestrictUsageHelp(); !strings.Contains(got, "#unrestrict") || strings.Contains(got, "!unrestrict") {
+		t.Fatalf("usage does not use configured prefix: %q", got)
+	}
+}

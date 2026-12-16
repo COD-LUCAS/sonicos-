@@ -236,6 +236,41 @@ func deleteRestrictedCmd(ctx context.Context, msg command.Message, args []string
 	})
 }
 
+func unrestrictCmd(ctx context.Context, msg command.Message, args []string, reply command.ReplyFunc) error {
+	info, ok, err := requireGroup(ctx, msg, reply)
+	if !ok || err != nil {
+		return err
+	}
+	if !isRestrictGroupAdmin(info, msg.Sender) && !isRestrictGroupAdmin(info, msg.SenderAlt) {
+		return reply(ctx, command.Reply{Text: "Only current group admins can use this command."})
+	}
+	if msg.ModerationStore == nil {
+		return reply(ctx, command.Reply{Text: "Restriction storage is unavailable right now."})
+	}
+	for _, arg := range args {
+		if !strings.HasPrefix(strings.TrimSpace(arg), "@") {
+			return reply(ctx, command.Reply{Text: unrestrictUsageHelp()})
+		}
+	}
+
+	target, ok := resolveRestrictTarget(msg, info)
+	if !ok {
+		return reply(ctx, command.Reply{Text: "Mention one valid group member or reply to one of their messages.\n" + unrestrictUsageHelp()})
+	}
+	userJIDs := participantJIDs(target)
+	if len(userJIDs) == 0 {
+		return reply(ctx, command.Reply{Text: "The selected member has no valid WhatsApp JID."})
+	}
+	if err := msg.ModerationStore.SetGroupMessageRestrictions(ctx, msg.Chat, userJIDs, nil); err != nil {
+		slog.Error("clear group message restrictions", "chat", msg.Chat, "target", userJIDs[0], "error", err)
+		return reply(ctx, command.Reply{Text: "Couldn't clear the restriction. Try again."})
+	}
+	return reply(ctx, command.Reply{
+		Text:     "✅ Cleared message restrictions for this member in this group.",
+		Mentions: []string{userJIDs[0]},
+	})
+}
+
 func restrictTypeLabels(types []restrictType) string {
 	labels := make([]string, len(types))
 	for i, messageType := range types {
@@ -250,5 +285,12 @@ func restrictUsageHelp() string {
 		"Usage: `%srestrict <type>[,<type>...] [@member]` or reply to a member's message.\nSupported types: %s.",
 		prefix,
 		restrictTypeLabels(allRestrictTypes),
+	)
+}
+
+func unrestrictUsageHelp() string {
+	return fmt.Sprintf(
+		"Usage: `%sunrestrict [@member]` or reply to one of the member's messages.",
+		command.CurrentPrefix(),
 	)
 }

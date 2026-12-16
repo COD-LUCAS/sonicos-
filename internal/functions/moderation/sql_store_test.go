@@ -142,6 +142,13 @@ func TestSQLStoreGroupMessageRestrictionsPersistAndStayScoped(t *testing.T) {
 	if err != nil || !got {
 		t.Fatalf("restriction did not survive store restart: restricted=%v err=%v", got, err)
 	}
+	if err := restartedStore.SetGroupMessageRestrictions(ctx, groupA, []string{alicePN, aliceLID}, nil); err != nil {
+		t.Fatalf("clear GroupMessageRestrictions: %v", err)
+	}
+	got, err = restartedStore.IsGroupMessageRestricted(ctx, groupA, []string{aliceLID}, "image")
+	if err != nil || got {
+		t.Fatalf("restriction was not cleared: restricted=%v err=%v", got, err)
+	}
 	if err := restartedStore.SetGroupMessageRestrictions(ctx, groupA, []string{bob}, []string{"voice"}); err == nil {
 		t.Fatal("expected unsupported message type to be rejected")
 	}
