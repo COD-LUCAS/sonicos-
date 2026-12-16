@@ -1,0 +1,42 @@
+# --- local secrets / runtime data ---
+.env
+data/
+bin/
+*.db
+*.db-shm
+*.db-wal
+/bot
+
+# --- Go build & test artifacts ---
+*.test
+*.out
+*.prof
+coverage.*
+coverage/
+cover/
+*.cover
+dist/
+build/
+*.exe
+*.test.bin
+*.wasm
+
+# --- compiled binaries / benches ---
+/bin/
+/sonicos
+/sonicos.exe
+*.test
+
+# --- editor / OS noise ---
+.DS_Store
+.idea/
+.vscode/*
+!.vscode/settings.json
+*.swp
+*.swo
+*~
+
+# --- local env / tooling junk ---
+*.log
+tmp/
+temp/

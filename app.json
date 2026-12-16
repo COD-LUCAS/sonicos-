@@ -1,0 +1,56 @@
+{
+  "name": "Sonicos WhatsApp Bot",
+  "description": "A Go WhatsApp bot built with whatsmeow, SQLite/PostgreSQL (Supabase), and a password-protected web onboarding dashboard.",
+  "repository": "https://github.com/SafwanGanz/Sonicos",
+  "keywords": ["go", "whatsapp", "whatsmeow", "sqlite", "postgres", "supabase"],
+  "stack": "container",
+  "env": {
+    "DATABASE_DRIVER": {
+      "description": "Optional database driver (sqlite3 or pgx). Automatically switches to pgx when DATABASE_URL starts with postgres:// or postgresql://.",
+      "required": false
+    },
+    "DATABASE_URL": {
+      "description": "Database URL. Set a Supabase, Neon, or Heroku PostgreSQL URL for persistent WhatsApp sessions and bot features with zero volumes; leave default for ephemeral SQLite.",
+      "value": "file:./data/sonicos.db?_foreign_keys=on&_journal_mode=WAL&_busy_timeout=5000"
+    },
+    "DASHBOARD_PASSWORD": {
+      "description": "Password (alphanumeric or numeric) required to unlock the web onboarding dashboard for QR or phone-number WhatsApp linking.",
+      "required": true
+    },
+    "BOT_PREFIX": {
+      "description": "Prefix used to invoke commands.",
+      "value": "!"
+    },
+    "BOT_MODE": {
+      "description": "Bot access mode: public (everyone) or private (bot account, owners, and sudo numbers only).",
+      "value": "public",
+      "required": false
+    },
+    "BOT_SUDO": {
+      "description": "Optional comma-separated sudo phone numbers or JIDs allowed in private mode.",
+      "required": false
+    },
+    "WORKERS": {
+      "description": "Concurrent command workers.",
+      "value": "8"
+    },
+    "QUEUE_SIZE": {
+      "description": "Maximum buffered incoming messages.",
+      "value": "512"
+    },
+    "COMMAND_TIMEOUT": {
+      "description": "Per-command execution timeout.",
+      "value": "60s"
+    },
+    "LOG_LEVEL": {
+      "description": "Application log level.",
+      "value": "info"
+    }
+  },
+  "formation": {
+    "web": {
+      "quantity": 1,
+      "size": "basic"
+    }
+  }
+}

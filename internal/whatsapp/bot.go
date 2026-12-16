@@ -1,0 +1,887 @@
+package whatsapp
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"log/slog"
+	"os"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/SafwanGanz/Sonicos/internal/commands"
+	"github.com/SafwanGanz/Sonicos/internal/dispatcher"
+	"github.com/SafwanGanz/Sonicos/internal/functions/welcome"
+	"github.com/SafwanGanz/Sonicos/internal/owner"
+	"github.com/SafwanGanz/Sonicos/internal/plugins"
+	"github.com/SafwanGanz/Sonicos/internal/queue"
+	"github.com/SafwanGanz/Sonicos/internal/workers"
+	"github.com/polymorfa/hypermeow"
+	"github.com/polymorfa/hypermeow/proto/waE2E"
+	"github.com/polymorfa/hypermeow/proto/waWa6"
+	"github.com/polymorfa/hypermeow/store"
+	"github.com/polymorfa/hypermeow/store/sqlstore"
+	"github.com/polymorfa/hypermeow/types"
+	"github.com/polymorfa/hypermeow/types/events"
+	waLog "github.com/polymorfa/hypermeow/util/log"
+	"github.com/purpshell/meowcaller"
+	"github.com/rs/zerolog"
+)
+
+const (
+	incomingSkewTolerance = 15 * time.Second
+	offlineSyncMaxAge     = 30 * time.Second
+)
+
+type Bot struct {
+	client     *whatsmeow.Client
+	callClient *meowcaller.Client
+	processor  *command.Processor
+	sender     *dispatcher.Sender
+	moderation command.ModerationStore
+	groups     *groupService
+	accountSvc command.AccountService
+	audioCache *stickerAudioCache
+	voCache    *viewOnceCache
+	fastStore  *fastDeviceContainer
+	workers    int
+	queue      chan *events.Message
+	jobs       *queue.Queue
+	jobProc    *queue.Processor
+	logger     *slog.Logger
+	statusCh   chan *events.Message
+	privacySem chan struct{}
+
+	autoApproveRequests bool
+	blockedNumbers      []string
+
+	sessionOpMu sync.Mutex
+	pairMu      sync.RWMutex
+	runCtx      context.Context
+	qrCancel    context.CancelFunc
+	qrSnap      QRSnapshot
+	qrReady     chan struct{}
+	connectedAt time.Time
+
+	syncMu                   sync.RWMutex
+	acceptAfter              time.Time
+	offlineSyncing           bool
+	offlineSyncStartedAt     time.Time
+	offlineMessagesRemaining int
+	awaitingConnect          bool
+	now                      func() time.Time
+	warmingUp                atomic.Bool
+	started                  atomic.Bool
+	reloginPending           atomic.Bool
+
+	listenerMu sync.RWMutex
+	listener   EventListener
+
+	callReplyMu sync.Mutex
+	callReplies map[string]time.Time
+
+	welcomeService *welcome.Service
+}
+
+func (b *Bot) shouldSendCallReply(callerKey string) bool {
+	if b == nil || callerKey == "" {
+		return false
+	}
+	now := b.currentTime()
+	b.callReplyMu.Lock()
+	defer b.callReplyMu.Unlock()
+	if b.callReplies == nil {
+		b.callReplies = make(map[string]time.Time)
+	}
+	for k, exp := range b.callReplies {
+		if now.After(exp) {
+			delete(b.callReplies, k)
+		}
+	}
+	if exp, ok := b.callReplies[callerKey]; ok && now.Before(exp) {
+		return false
+	}
+	b.callReplies[callerKey] = now.Add(5 * time.Minute)
+	return true
+}
+
+// CallClient returns the meowcaller engine used for group audio streaming.
+func (b *Bot) CallClient() *meowcaller.Client { return b.callClient }
+
+// WelcomeService returns the welcome/profile lookup service if initialized.
+func (b *Bot) WelcomeService() *welcome.Service {
+	if b == nil {
+		return nil
+	}
+	return b.welcomeService
+}
+
+func (b *Bot) SetModerationStore(store command.ModerationStore) {
+	b.moderation = store
+	if settingsStore, ok := store.(welcome.SettingsStore); ok {
+		b.welcomeService = welcome.NewService(b.client, settingsStore, b.logger)
+	}
+}
+
+func whatsmeowCallLogger(logger *slog.Logger) zerolog.Logger {
+	zl := zerolog.New(os.Stdout).With().Timestamp().Logger()
+	if logger != nil {
+		zl = zl.Level(zerolog.InfoLevel)
+	}
+	return zl
+}
+
+func (b *Bot) SetMessageQueue(q *queue.Queue) {
+	b.jobs = q
+	if q != nil {
+		b.jobProc = queue.NewProcessor(q, b.processMessage, b.logger)
+	}
+}
+
+func (b *Bot) EnableFastStore(ctx context.Context, db *sql.DB) {
+	if b == nil || b.client == nil || b.client.Store == nil || db == nil {
+		return
+	}
+	b.fastStore = attachFastStore(ctx, b.client.Store, db, b.logger)
+}
+
+func (b *Bot) FlushStore(ctx context.Context) error {
+	if b == nil || b.fastStore == nil {
+		return nil
+	}
+	return b.fastStore.Flush(ctx)
+}
+
+func (b *Bot) SetEventListener(fn EventListener) {
+	b.listenerMu.Lock()
+	b.listener = fn
+	b.listenerMu.Unlock()
+}
+
+func (b *Bot) emitEvent(event string, data any) {
+	b.listenerMu.RLock()
+	fn := b.listener
+	b.listenerMu.RUnlock()
+	if fn != nil {
+		fn(event, data)
+	}
+}
+
+func (b *Bot) baseCtx() context.Context {
+	b.pairMu.RLock()
+	ctx := b.runCtx
+	b.pairMu.RUnlock()
+	if ctx != nil {
+		return ctx
+	}
+	return context.Background()
+}
+
+func (b *Bot) currentTime() time.Time {
+	if b != nil && b.now != nil {
+		return b.now().UTC()
+	}
+	return time.Now().UTC()
+}
+
+func (b *Bot) markConnecting() {
+	now := b.currentTime()
+	b.syncMu.Lock()
+	b.acceptAfter = now
+	b.offlineSyncing = false
+	b.offlineMessagesRemaining = 0
+	b.awaitingConnect = true
+	b.syncMu.Unlock()
+}
+
+func (b *Bot) markConnected() {
+	now := b.currentTime()
+	b.syncMu.Lock()
+	if b.awaitingConnect {
+		if now.After(b.acceptAfter) {
+			b.acceptAfter = now
+		}
+		b.awaitingConnect = false
+	}
+	b.syncMu.Unlock()
+}
+
+func (b *Bot) markDisconnected() {
+	b.syncMu.Lock()
+	b.offlineSyncing = false
+	b.offlineMessagesRemaining = 0
+	b.awaitingConnect = true
+	b.syncMu.Unlock()
+}
+
+func (b *Bot) markOfflineSyncStarted(messages int) {
+	if messages <= 0 {
+		return
+	}
+	now := b.currentTime()
+	b.syncMu.Lock()
+	b.offlineSyncing = true
+	b.offlineSyncStartedAt = now
+	b.offlineMessagesRemaining = messages
+	if b.awaitingConnect && now.After(b.acceptAfter) {
+		b.acceptAfter = now
+	}
+	b.syncMu.Unlock()
+}
+
+func (b *Bot) markOfflineSyncCompleted() {
+	b.syncMu.Lock()
+	b.offlineSyncing = false
+	b.offlineSyncStartedAt = time.Time{}
+	b.offlineMessagesRemaining = 0
+	b.syncMu.Unlock()
+}
+
+func (b *Bot) isMessageWithinLiveWindow(evt *events.Message) bool {
+	if evt == nil || evt.Info.Timestamp.IsZero() {
+		return true
+	}
+	b.syncMu.RLock()
+	acceptAfter := b.acceptAfter
+	b.syncMu.RUnlock()
+	if acceptAfter.IsZero() {
+		return true
+	}
+	earliestAccepted := acceptAfter.Truncate(time.Second).Add(-incomingSkewTolerance)
+	return !evt.Info.Timestamp.UTC().Before(earliestAccepted)
+}
+
+func (b *Bot) shouldIgnoreIncomingMessage(evt *events.Message) (string, bool) {
+	if ShouldIgnoreMessage(evt) {
+		return "ignored_event", true
+	}
+
+	now := b.currentTime()
+
+	b.syncMu.Lock()
+	if b.offlineSyncing && !b.offlineSyncStartedAt.IsZero() && now.Sub(b.offlineSyncStartedAt) > offlineSyncMaxAge {
+		b.offlineSyncing = false
+		b.offlineSyncStartedAt = time.Time{}
+		b.offlineMessagesRemaining = 0
+	}
+	offlineSyncing := b.offlineSyncing
+	awaitingConnect := b.awaitingConnect
+	acceptAfter := b.acceptAfter
+	if offlineSyncing {
+		isClearlyLive := !evt.Info.Timestamp.IsZero() &&
+			!acceptAfter.IsZero() &&
+			evt.Info.Timestamp.UTC().After(acceptAfter.Truncate(time.Second).Add(incomingSkewTolerance))
+		if !isClearlyLive {
+			if b.offlineMessagesRemaining > 0 {
+				b.offlineMessagesRemaining--
+				if b.offlineMessagesRemaining == 0 {
+					b.offlineSyncing = false
+					b.offlineSyncStartedAt = time.Time{}
+				}
+			}
+			b.syncMu.Unlock()
+			return "offline_sync", true
+		}
+	}
+	b.syncMu.Unlock()
+
+	cutoff := acceptAfter
+	if awaitingConnect {
+		if now.After(cutoff) {
+			cutoff = now
+		}
+	}
+
+	if !cutoff.IsZero() && !evt.Info.Timestamp.IsZero() {
+		earliestAccepted := cutoff.Truncate(time.Second).Add(-incomingSkewTolerance)
+		if evt.Info.Timestamp.UTC().Before(earliestAccepted) {
+			return "before_connect", true
+		}
+	}
+
+	return "", false
+}
+
+func (b *Bot) shouldIgnoreGroupChange(evt *events.GroupInfo) (string, bool) {
+	if evt == nil || (len(evt.Join) == 0 && len(evt.Leave) == 0) {
+		return "empty_change", true
+	}
+	now := b.currentTime()
+
+	b.syncMu.Lock()
+	if b.offlineSyncing && !b.offlineSyncStartedAt.IsZero() && now.Sub(b.offlineSyncStartedAt) > offlineSyncMaxAge {
+		b.offlineSyncing = false
+		b.offlineSyncStartedAt = time.Time{}
+		b.offlineMessagesRemaining = 0
+	}
+	offlineSyncing := b.offlineSyncing
+	awaitingConnect := b.awaitingConnect
+	acceptAfter := b.acceptAfter
+	b.syncMu.Unlock()
+
+	const joinSkewTolerance = 30 * time.Second
+	if offlineSyncing {
+		isClearlyLive := !evt.Timestamp.IsZero() &&
+			!acceptAfter.IsZero() &&
+			evt.Timestamp.UTC().After(acceptAfter.Truncate(time.Second).Add(incomingSkewTolerance))
+		if !isClearlyLive {
+			return "offline_sync", true
+		}
+	}
+
+	cutoff := acceptAfter
+	if awaitingConnect && now.After(cutoff) {
+		cutoff = now
+	}
+	if !cutoff.IsZero() && !evt.Timestamp.IsZero() {
+		earliestAccepted := cutoff.Truncate(time.Second).Add(-joinSkewTolerance)
+		if evt.Timestamp.UTC().Before(earliestAccepted) {
+			return "before_connect", true
+		}
+	}
+	return "", false
+}
+
+func (b *Bot) warmGroupCache(ctx context.Context) {
+	if b.client == nil || b.client.Store == nil || b.client.Store.ID == nil {
+		return
+	}
+	if !b.warmingUp.CompareAndSwap(false, true) {
+		return
+	}
+	defer b.warmingUp.Store(false)
+
+	warmCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	joined, err := b.client.GetJoinedGroups(warmCtx)
+	if err != nil {
+		if b.logger != nil {
+			b.logger.Debug("group cache pre-warm skipped", "error", err)
+		}
+		return
+	}
+	if b.groups != nil {
+		for _, g := range joined {
+			b.groups.Prime(g)
+		}
+	}
+}
+
+func loginClientPayload(device *store.Device) *waWa6.ClientPayload {
+	if device == nil {
+		return nil
+	}
+	payload := device.GetClientPayload()
+	if payload == nil || device.ID == nil {
+		return payload
+	}
+	// Present logged-in companion sessions with Android UserAgent and no WebInfo
+	// so WhatsApp delivers view-once media payloads instead of withholding them
+	// as <unavailable type="view_once"/>. Registration (device.ID == nil) stays
+	// on the default WEB payload so QR and pairing-code linking remain accepted.
+	if payload.UserAgent == nil {
+		payload.UserAgent = &waWa6.ClientPayload_UserAgent{}
+	}
+	payload.UserAgent.Platform = waWa6.ClientPayload_UserAgent_ANDROID.Enum()
+	payload.WebInfo = nil
+	return payload
+}
+
+func NewBot(store *sqlstore.Container, processor *command.Processor, workers, queueSize int, logger *slog.Logger, autoApproveRequests bool, blockedNumbers []string) (*Bot, error) {
+	device, err := store.GetFirstDevice(context.Background())
+	if err != nil {
+		return nil, fmt.Errorf("load WhatsApp device: %w", err)
+	}
+
+	client := whatsmeow.NewClient(device, waLog.Stdout("whatsmeow", "INFO", false))
+	client.EnableAutoReconnect = true
+	client.InitialAutoReconnect = true
+	client.GetClientPayload = func() *waWa6.ClientPayload {
+		return loginClientPayload(device)
+	}
+
+	// Diagnostic: log every call-related event the client receives so we can see
+	// what a group voice chat actually emits.
+	client.AddEventHandler(func(evt any) {
+		name := fmt.Sprintf("%T", evt)
+		if strings.Contains(name, "Call") {
+			slog.Info("raw call event", "type", name)
+		}
+	})
+
+	// meowcaller must wrap the client before it connects so call event handlers
+	// are installed before the receive loop starts.
+	callClient := meowcaller.NewClient(client, meowcaller.WithLogger(whatsmeowCallLogger(logger)))
+
+	now := time.Now().UTC()
+	sendFn := func(ctx context.Context, chat types.JID, msg *waE2E.Message) (*whatsmeow.SendResponse, error) {
+		resp, err := client.SendMessage(ctx, chat, msg)
+		if err != nil {
+			return nil, err
+		}
+		return &resp, nil
+	}
+	groupsSvc := newGroupServiceCache(client)
+	bot := &Bot{
+		client:              client,
+		callClient:          callClient,
+		processor:           processor,
+		sender:              dispatcher.New(sendFn, StripQuotedContext, dispatcher.DefaultFallbackTimeout),
+		groups:              groupsSvc,
+		accountSvc:          newAccountService(client, groupsSvc),
+		audioCache:          newStickerAudioCache(),
+		voCache:             newViewOnceCache(),
+		workers:             workers,
+		queue:               make(chan *events.Message, queueSize),
+		statusCh:            make(chan *events.Message, 64),
+		privacySem:          make(chan struct{}, 8),
+		logger:              logger,
+		autoApproveRequests: autoApproveRequests,
+		blockedNumbers:      blockedNumbers,
+		qrSnap:              QRSnapshot{State: "disconnected"},
+		acceptAfter:         now,
+		awaitingConnect:     true,
+		now:                 time.Now,
+	}
+
+	return bot, nil
+}
+
+func (b *Bot) Run(ctx context.Context) error {
+	if !b.started.CompareAndSwap(false, true) {
+		return fmt.Errorf("bot already started")
+	}
+	b.pairMu.Lock()
+	b.runCtx = ctx
+	b.pairMu.Unlock()
+
+	workerCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	pool := workers.New(b.workers)
+	defer func() {
+		cancel()
+		pool.Wait()
+	}()
+	pool.Start(workerCtx, (&workers.Worker[*events.Message]{
+		Queue:  b.queue,
+		Handle: b.processJob,
+		Logger: b.logger,
+	}).Run)
+
+	if b.autoApproveRequests && len(b.blockedNumbers) > 0 {
+		pool.Go(workerCtx, (&workers.Scheduler{Interval: 30 * time.Second, Task: b.autoApproveOnce}).Run)
+	}
+
+	if b.jobs != nil {
+		pool.Go(workerCtx, (&workers.Scheduler{Interval: queue.PollEvery, Task: b.sweepOnce}).Run)
+	}
+
+	if b.moderation != nil {
+		pool.Go(workerCtx, (&workers.Scheduler{Interval: 15 * time.Second, Task: b.dispatchDueReminders}).Run)
+	}
+	pool.Go(workerCtx, b.runStatusWorker)
+
+	b.client.AddEventHandler(b.handleEvent(workerCtx))
+
+	if b.client.Store.ID == nil {
+		if err := b.startPairingSession(ctx); err != nil {
+			return fmt.Errorf("prepare WhatsApp pairing: %w", err)
+		}
+	} else {
+		b.markConnecting()
+		if err := b.client.ConnectContext(ctx); err != nil {
+			return fmt.Errorf("connect to WhatsApp: %w", err)
+		}
+	}
+
+	<-ctx.Done()
+	b.cancelPairingSession()
+	b.client.Disconnect()
+	if b.fastStore != nil {
+		flushCtx, flushCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		b.fastStore.Close(flushCtx)
+		flushCancel()
+	}
+	return nil
+}
+
+func (b *Bot) handleEvent(ctx context.Context) whatsmeow.EventHandler {
+	return func(raw any) {
+		switch evt := raw.(type) {
+		case *events.Message:
+			if evt != nil && evt.Info.Chat == types.StatusBroadcastJID {
+				b.enqueueStatusBroadcast(evt)
+				return
+			}
+			if evt != nil && evt.UnavailableRequestID != "" && !evt.Info.Chat.IsBroadcastList() {
+				b.handlePlaceholderResend(ctx, evt)
+				return
+			}
+			if reason, ignore := b.shouldIgnoreIncomingMessage(evt); ignore {
+				if reason != "ignored_event" {
+					b.rememberViewOnce(ctx, evt)
+				}
+				if evt != nil && b.logger != nil {
+					b.logger.Debug("ignoring incoming WhatsApp message",
+						"reason", reason,
+						"chat", evt.Info.Chat.String(),
+						"message_id", evt.Info.ID,
+						"timestamp", evt.Info.Timestamp.UTC(),
+					)
+				}
+				return
+			}
+			if targetChat, targetMsgID, isRevoke := isRevokeProtocolMessage(evt); isRevoke {
+				go b.handleIncomingRevoke(ctx, evt, targetChat, targetMsgID)
+				return
+			}
+			if targetChat, targetMsgID, newText, isEdit := isEditProtocolMessage(evt); isEdit {
+				go b.handleIncomingEdit(ctx, evt, targetChat, targetMsgID, newText)
+				return
+			}
+			b.rememberViewOnce(ctx, evt)
+			b.observeMessageForPrivacy(ctx, evt)
+			b.recordRestrictedMessage(evt)
+			if b.logger != nil {
+				b.logger.Debug("received WhatsApp message", "chat", evt.Info.Chat.String(), "sender", evt.Info.Sender.String(), "message_id", evt.Info.ID)
+			}
+			b.deliverMessage(ctx, evt)
+		case *events.CallOffer:
+			if evt != nil {
+				go b.handleIncomingCallOffer(ctx, evt)
+			}
+		case *events.UndecryptableMessage:
+			b.handleUndecryptableMessage(ctx, evt)
+		case *events.OfflineSyncPreview:
+			if evt == nil {
+				return
+			}
+			if b.logger != nil {
+				b.logger.Info("WhatsApp offline sync started", "total", evt.Total, "messages", evt.Messages)
+			}
+			b.markOfflineSyncStarted(evt.Messages)
+		case *events.OfflineSyncCompleted:
+			if evt == nil {
+				return
+			}
+			if b.logger != nil {
+				b.logger.Info("WhatsApp offline sync completed", "count", evt.Count)
+			}
+			b.markOfflineSyncCompleted()
+		case *events.GroupInfo:
+			if evt != nil && b.groups != nil {
+				b.groups.Invalidate(evt.JID.String())
+			}
+			if evt != nil && (len(evt.Join) > 0 || len(evt.Leave) > 0 || len(evt.Promote) > 0 || len(evt.Demote) > 0) && b.welcomeService != nil {
+				if reason, ignore := b.shouldIgnoreGroupChange(evt); ignore {
+					if b.logger != nil {
+						b.logger.Debug("ignoring group change event", "group", evt.JID.String(), "reason", reason)
+					}
+					return
+				}
+				go func(groupEvt *events.GroupInfo) {
+					wctx, cancel := context.WithTimeout(ctx, 45*time.Second)
+					defer cancel()
+					if err := b.welcomeService.HandleGroupInfo(wctx, groupEvt); err != nil && b.logger != nil {
+						b.logger.Error("handle group change", "group", groupEvt.JID.String(), "error", err)
+					}
+				}(evt)
+			}
+		case *events.Connected:
+			if b.logger != nil {
+				b.logger.Info("WhatsApp connected")
+			}
+			b.markConnected()
+			connectedAt := b.currentTime()
+			b.pairMu.Lock()
+			b.connectedAt = connectedAt
+			b.qrSnap = QRSnapshot{State: "connected"}
+			b.pairMu.Unlock()
+			b.emitEvent("status", map[string]any{"event": "connected"})
+			go b.warmGroupCache(ctx)
+		case *events.Disconnected:
+			if b.logger != nil {
+				b.logger.Warn("WhatsApp disconnected")
+			}
+			b.markDisconnected()
+			b.pairMu.Lock()
+			b.connectedAt = time.Time{}
+			if b.client != nil && b.client.Store != nil && b.client.Store.ID != nil {
+				b.qrSnap = QRSnapshot{State: "disconnected"}
+			}
+			b.pairMu.Unlock()
+			b.emitEvent("status", map[string]any{"event": "disconnected"})
+		case *events.LoggedOut:
+			reason := ""
+			if evt != nil {
+				reason = evt.Reason.String()
+			}
+			if b.logger != nil {
+				b.logger.Error("WhatsApp session logged out", "reason", reason)
+			}
+			b.markDisconnected()
+			b.pairMu.Lock()
+			b.connectedAt = time.Time{}
+			b.qrSnap = QRSnapshot{State: "disconnected"}
+			b.pairMu.Unlock()
+			b.emitEvent("status", map[string]any{"event": "logged_out", "reason": reason})
+			if ctx.Err() == nil && b.reloginPending.CompareAndSwap(false, true) {
+				go func() {
+					defer b.reloginPending.Store(false)
+					if err := b.startPairingSession(b.baseCtx()); err != nil && b.logger != nil {
+						b.logger.Warn("failed to restart pairing session after logout", "error", err)
+					}
+				}()
+			}
+		}
+	}
+}
+
+// deliverMessage persists an accepted inbound message to the durable queue and,
+// when possible, hands it straight to a worker via the in-memory channel. When
+// no durable queue is configured it falls back to a best-effort channel send.
+func (b *Bot) deliverMessage(ctx context.Context, evt *events.Message) {
+	if b.jobs == nil {
+		select {
+		case b.queue <- evt:
+		case <-ctx.Done():
+		default:
+			if b.logger != nil {
+				b.logger.Warn("message queue full; dropping incoming message", "chat", evt.Info.Chat.String(), "message_id", evt.Info.ID)
+			}
+		}
+		return
+	}
+
+	inserted, err := b.jobs.EnqueueAndClaim(ctx, evt)
+	if err != nil {
+		b.logger.Error("persist incoming message failed", "chat", evt.Info.Chat.String(), "message_id", evt.Info.ID, "error", err)
+		return
+	}
+	if !inserted {
+		return
+	}
+
+	select {
+	case b.queue <- evt:
+	case <-ctx.Done():
+		relCtx, relCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		if relErr := b.jobs.ReleaseToPending(relCtx, evt.Info.Chat.String(), string(evt.Info.ID)); relErr != nil && b.logger != nil {
+			b.logger.Warn("release unqueued message job failed", "chat", evt.Info.Chat.String(), "message_id", evt.Info.ID, "error", relErr)
+		}
+		relCancel()
+	default:
+		// Revert to pending so the recovery sweeper can pick it up immediately.
+		relCtx, relCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		if relErr := b.jobs.ReleaseToPending(relCtx, evt.Info.Chat.String(), string(evt.Info.ID)); relErr != nil && b.logger != nil {
+			b.logger.Warn("release unqueued message job failed", "chat", evt.Info.Chat.String(), "message_id", evt.Info.ID, "error", relErr)
+		}
+		relCancel()
+		if b.logger != nil {
+			b.logger.Debug("message persisted; awaiting sweeper pickup", "chat", evt.Info.Chat.String(), "message_id", evt.Info.ID)
+		}
+	}
+}
+
+func (b *Bot) sweepOnce(ctx context.Context) {
+	if b.jobProc == nil {
+		return
+	}
+	limit := b.workers
+	if limit < 1 {
+		limit = 1
+	}
+	jobs, err := b.jobs.ClaimNext(ctx, limit)
+	if err != nil {
+		if b.logger != nil {
+			b.logger.Warn("claim pending message jobs failed", "error", err)
+		}
+		return
+	}
+	sem := make(chan struct{}, limit)
+	for _, job := range jobs {
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+			return
+		}
+		go func(job queue.Job) {
+			defer func() { <-sem }()
+			if err := b.jobProc.ProcessClaimed(ctx, job); err != nil && b.logger != nil {
+				b.logger.Error("recovered job processing failed", "chat", job.ChatJID, "message_id", job.MessageID, "error", err)
+			}
+		}(job)
+	}
+}
+
+// autoApproveOnce processes pending group join requests once.
+func (b *Bot) autoApproveOnce(ctx context.Context) {
+	b.processPendingJoinRequests(ctx)
+}
+
+func (b *Bot) processPendingJoinRequests(ctx context.Context) {
+	if b.groups == nil || b.client == nil || b.client.Store == nil || b.client.Store.ID == nil {
+		return
+	}
+	if owner.IsPrivate() {
+		return
+	}
+
+	joinedGroups, err := b.client.GetJoinedGroups(ctx)
+	if err != nil {
+		if b.logger != nil {
+			b.logger.Debug("failed to get joined groups for auto-approve", "error", err)
+		}
+		return
+	}
+
+	for _, group := range joinedGroups {
+		groupJID := group.JID.String()
+		if b.moderation != nil {
+			if cfg, err := b.moderation.GetGroupConfig(ctx, groupJID); err == nil && !cfg.BotEnabled {
+				continue
+			}
+		}
+
+		groupInfo, err := b.groups.GetInfo(ctx, groupJID)
+		if err != nil {
+			continue
+		}
+
+		botIsAdmin := false
+		for _, p := range groupInfo.Participants {
+			if p.JID == b.client.Store.ID.String() && p.IsAdmin {
+				botIsAdmin = true
+				break
+			}
+		}
+
+		if !botIsAdmin {
+			continue
+		}
+
+		reqs, err := b.groups.GetJoinRequests(ctx, groupJID)
+		if err != nil || len(reqs) == 0 {
+			continue
+		}
+
+		var toApprove []string
+		var toReject []string
+
+		for _, req := range reqs {
+			userNum := jidUser(req.JID)
+			blocked := false
+			for _, blockedNum := range b.blockedNumbers {
+				if jidUser(blockedNum) == userNum {
+					blocked = true
+					break
+				}
+			}
+
+			if blocked {
+				toReject = append(toReject, req.JID)
+				if b.logger != nil {
+					b.logger.Info("auto-rejecting join request from blocked number", "group", groupJID, "user", req.JID)
+				}
+			} else {
+				toApprove = append(toApprove, req.JID)
+				if b.logger != nil {
+					b.logger.Info("auto-approving join request", "group", groupJID, "user", req.JID)
+				}
+			}
+		}
+
+		if len(toApprove) > 0 {
+			if err := b.groups.UpdateJoinRequests(ctx, groupJID, toApprove, true); err != nil {
+				if b.logger != nil {
+					b.logger.Error("failed to auto-approve join requests", "group", groupJID, "error", err)
+				}
+			}
+		}
+
+		if len(toReject) > 0 {
+			if err := b.groups.UpdateJoinRequests(ctx, groupJID, toReject, false); err != nil {
+				if b.logger != nil {
+					b.logger.Error("failed to auto-reject join requests", "group", groupJID, "error", err)
+				}
+			}
+		}
+	}
+}
+
+func jidUser(jid string) string {
+	jid = strings.TrimSpace(jid)
+	if idx := strings.Index(jid, "@"); idx >= 0 {
+		jid = jid[:idx]
+	}
+	if idx := strings.Index(jid, ":"); idx >= 0 {
+		jid = jid[:idx]
+	}
+	return jid
+}
+
+// recordRestrictedMessage indexes a group message by category so admins can
+// revoke it later with !restrict. Bot messages and non-group messages are skipped.
+func (b *Bot) recordRestrictedMessage(evt *events.Message) {
+	if evt == nil || evt.Message == nil || evt.Info.IsFromMe || !evt.Info.IsGroup {
+		return
+	}
+	chat := evt.Info.Chat.ToNonAD().String()
+	sender := evt.Info.Sender.ToNonAD().String()
+	if sender == "" {
+		return
+	}
+	if b.client != nil && b.client.Store != nil && b.client.Store.ID != nil && jidUser(sender) == jidUser(b.client.Store.ID.User) {
+		return
+	}
+	kind := classifyRestrictedKind(evt.Message)
+	if kind == "" {
+		return
+	}
+	plugins.RecordRestricted(chat, sender, kind, string(evt.Info.ID), evt.Info.Timestamp)
+}
+
+// classifyRestrictedKind returns the restrict category for a raw message, or
+// "" when it carries none of the restrictable types.
+func classifyRestrictedKind(message *waE2E.Message) string {
+	if message == nil {
+		return ""
+	}
+	viewOnce := isViewOnceEvent(&events.Message{Message: message}) || hasViewOnceWrapper(message)
+	hasAudio := message.GetAudioMessage() != nil
+	hasImage := message.GetImageMessage() != nil
+	hasVideo := message.GetVideoMessage() != nil
+	switch {
+	case message.GetStickerMessage() != nil:
+		return "sticker"
+	case viewOnce:
+		if hasAudio && !hasImage && !hasVideo {
+			return "voice"
+		}
+		if hasVideo {
+			return "video"
+		}
+		if hasAudio {
+			return "audio"
+		}
+		if hasImage {
+			return "image"
+		}
+		return "viewonce"
+	case hasVideo:
+		return "video"
+	case hasAudio:
+		if message.GetAudioMessage().GetPTT() {
+			return "voice"
+		}
+		return "audio"
+	case hasImage:
+		return "image"
+	case extractText(message) != "":
+		return "text"
+	}
+	return ""
+}

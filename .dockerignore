@@ -1,0 +1,12 @@
+# syntax=docker/dockerfile:1
+.git
+data
+bin
+*.db
+*.db-shm
+*.db-wal
+.env
+bot
+docs
+tests
+scripts
