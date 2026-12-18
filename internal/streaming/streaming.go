@@ -20,6 +20,7 @@ const maxGroupCallTargets = 31
 var (
 	mu          sync.Mutex
 	client      *meowcaller.Client
+	callUnmuter func(context.Context, string, types.JID) error
 	active      *meowcaller.Call
 	activeGroup string
 	player      *meowcaller.Player
@@ -35,6 +36,14 @@ func SetClient(c *meowcaller.Client) {
 	if c != nil {
 		c.OnIncomingCall(handleIncoming)
 	}
+}
+
+// SetCallUnmuter installs the WhatsApp signaling callback used to unmute an
+// incoming group call before sending audio.
+func SetCallUnmuter(unmuter func(context.Context, string, types.JID) error) {
+	mu.Lock()
+	callUnmuter = unmuter
+	mu.Unlock()
 }
 
 // Client returns the configured engine, or nil if unset.
@@ -174,12 +183,23 @@ func Stream(ctx context.Context, groupJID types.JID, targets []string, wavPath s
 		return fmt.Errorf("open audio: %w", err)
 	}
 
-	call, err := reuseOrPlace(ctx, c, groupJID, targets)
+	call, incoming, err := reuseOrPlace(ctx, c, groupJID, targets)
 	if err != nil {
 		return err
 	}
 	if call == nil {
 		return fmt.Errorf("could not start the group call")
+	}
+	if incoming {
+		mu.Lock()
+		unmute := callUnmuter
+		mu.Unlock()
+		if unmute == nil {
+			return fmt.Errorf("call unmute signaling is not configured")
+		}
+		if err := unmute(ctx, call.ID(), call.Peer()); err != nil {
+			return fmt.Errorf("unmute incoming group call: %w", err)
+		}
 	}
 	play(call, src)
 	slog.Info("streaming audio into group call", "group", groupJID.String(), "call_id", call.ID(), "state", call.State())
@@ -305,16 +325,17 @@ func play(call *meowcaller.Call, src meowcaller.AudioSource) {
 	mu.Unlock()
 }
 
-func reuseOrPlace(ctx context.Context, c *meowcaller.Client, groupJID types.JID, targets []string) (*meowcaller.Call, error) {
+func reuseOrPlace(ctx context.Context, c *meowcaller.Client, groupJID types.JID, targets []string) (*meowcaller.Call, bool, error) {
 	key := groupJID.String()
 
 	mu.Lock()
 	if active != nil {
 		if activeCallMatchesGroup(activeGroup, key) {
 			call := active
+			incoming := activeGroup == ""
 			mu.Unlock()
 			slog.Info("reusing active group call", "group", key, "call_id", call.ID())
-			return call, nil
+			return call, incoming, nil
 		}
 		oldCall, oldPlayer, oldGroup := active, player, activeGroup
 		active = nil
@@ -331,7 +352,7 @@ func reuseOrPlace(ctx context.Context, c *meowcaller.Client, groupJID types.JID,
 				active, activeGroup = oldCall, oldGroup
 			}
 			mu.Unlock()
-			return nil, fmt.Errorf("end call in another group: %w", err)
+			return nil, false, fmt.Errorf("end call in another group: %w", err)
 		}
 		slog.Info("ended active call for another group", "group", oldGroup, "call_id", oldCall.ID())
 	} else {
@@ -345,7 +366,7 @@ func reuseOrPlace(ctx context.Context, c *meowcaller.Client, groupJID types.JID,
 	call, err := c.GroupCallWithOptions(ctx, targets, meowcaller.GroupCallOptions{GroupJID: key})
 	if err != nil {
 		slog.Error("place group call failed", "group", key, "error", err)
-		return nil, err
+		return nil, false, err
 	}
 
 	call.OnEnd(func(reason string) {
@@ -364,7 +385,7 @@ func reuseOrPlace(ctx context.Context, c *meowcaller.Client, groupJID types.JID,
 	activeGroup = key
 	mu.Unlock()
 	slog.Info("group call placed", "group", key, "call_id", call.ID())
-	return call, nil
+	return call, false, nil
 }
 
 func activeCallMatchesGroup(activeGroup, requestedGroup string) bool {
