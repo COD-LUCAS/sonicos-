@@ -3,6 +3,7 @@ package streaming
 import (
 	"context"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"os/exec"
@@ -119,22 +120,42 @@ func ConvertToWAV(ctx context.Context, data []byte) (string, error) {
 	cmd := exec.CommandContext(ctx, bin,
 		"-hide_banner", "-loglevel", "error", "-y",
 		"-i", inPath,
-		"-ar", "16000", "-ac", "1", "-f", "wav",
+		"-map", "0:a:0", "-vn",
+		"-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", "-sample_fmt", "s16", "-f", "wav",
 		outPath,
 	)
 	if outBytes, err := cmd.CombinedOutput(); err != nil {
 		os.Remove(outPath)
 		return "", fmt.Errorf("ffmpeg convert: %w: %s", err, string(outBytes))
 	}
-	info, statErr := os.Stat(outPath)
-	size := int64(-1)
-	if statErr == nil {
-		size = info.Size()
+	info, err := os.Stat(outPath)
+	if err != nil {
+		os.Remove(outPath)
+		return "", fmt.Errorf("stat converted wav: %w", err)
 	}
+	size := info.Size()
 	slog.Info("converted audio to wav", "path", outPath, "bytes", size, "input_bytes", len(data))
 	if size <= 0 {
 		os.Remove(outPath)
 		return "", fmt.Errorf("ffmpeg produced empty wav")
+	}
+	probe, err := meowcaller.WAVFile(outPath)
+	if err != nil {
+		os.Remove(outPath)
+		return "", fmt.Errorf("ffmpeg produced invalid wav: %w", err)
+	}
+	_, err = probe.ReadFrame()
+	closeErr := probe.Close()
+	if err != nil {
+		os.Remove(outPath)
+		if err == io.EOF {
+			return "", fmt.Errorf("ffmpeg produced wav without audio samples")
+		}
+		return "", fmt.Errorf("read converted wav: %w", err)
+	}
+	if closeErr != nil {
+		os.Remove(outPath)
+		return "", fmt.Errorf("close converted wav: %w", closeErr)
 	}
 	return outPath, nil
 }
