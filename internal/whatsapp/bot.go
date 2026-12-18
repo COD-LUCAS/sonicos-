@@ -19,6 +19,7 @@ import (
 	"github.com/SafwanGanz/Sonicos/internal/queue"
 	"github.com/SafwanGanz/Sonicos/internal/workers"
 	"github.com/polymorfa/hypermeow"
+	waBinary "github.com/polymorfa/hypermeow/binary"
 	"github.com/polymorfa/hypermeow/proto/waE2E"
 	"github.com/polymorfa/hypermeow/proto/waWa6"
 	"github.com/polymorfa/hypermeow/store"
@@ -27,13 +28,13 @@ import (
 	"github.com/polymorfa/hypermeow/types/events"
 	waLog "github.com/polymorfa/hypermeow/util/log"
 	"github.com/purpshell/meowcaller"
+	"github.com/purpshell/meowcaller/signaling"
 	"github.com/rs/zerolog"
 )
 
 const (
-	incomingSkewTolerance    = 15 * time.Second
-	offlineSyncMaxAge        = 30 * time.Second
-	placeholderCommandMaxAge = 2 * time.Minute
+	incomingSkewTolerance = 15 * time.Second
+	offlineSyncMaxAge     = 30 * time.Second
 )
 
 type Bot struct {
@@ -110,6 +111,31 @@ func (b *Bot) shouldSendCallReply(callerKey string) bool {
 
 // CallClient returns the meowcaller engine used for group audio streaming.
 func (b *Bot) CallClient() *meowcaller.Client { return b.callClient }
+
+// UnmuteCall tells WhatsApp that this client is unmuted in an active group call.
+func (b *Bot) UnmuteCall(ctx context.Context, callID string, creator types.JID) error {
+	if b == nil || b.client == nil {
+		return fmt.Errorf("WhatsApp client unavailable")
+	}
+	internals := b.client.DangerousInternals()
+	node, err := buildCallUnmuteNode(callID, creator, internals.GenerateRequestID())
+	if err != nil {
+		return err
+	}
+	if err := internals.SendNode(ctx, node); err != nil {
+		return fmt.Errorf("send group-call unmute signal: %w", err)
+	}
+	return nil
+}
+
+func buildCallUnmuteNode(callID string, creator types.JID, requestID string) (waBinary.Node, error) {
+	if callID == "" || creator.IsEmpty() || requestID == "" {
+		return waBinary.Node{}, fmt.Errorf("call ID, creator, and request ID are required to unmute")
+	}
+	node := signaling.BuildMuteV2(callID, types.NewJID(callID, "call"), creator, "0")
+	node.Attrs["id"] = requestID
+	return node, nil
+}
 
 // WelcomeService returns the welcome/profile lookup service if initialized.
 func (b *Bot) WelcomeService() *welcome.Service {
@@ -399,7 +425,6 @@ func NewBot(store *sqlstore.Container, processor *command.Processor, workers, qu
 	client := whatsmeow.NewClient(device, waLog.Stdout("whatsmeow", "INFO", false))
 	client.EnableAutoReconnect = true
 	client.InitialAutoReconnect = true
-	client.AutomaticMessageRerequestFromPhone = true
 	client.GetClientPayload = func() *waWa6.ClientPayload {
 		return loginClientPayload(device)
 	}
@@ -467,28 +492,17 @@ func (b *Bot) Run(ctx context.Context) error {
 		cancel()
 		pool.Wait()
 	}()
-	pool.Go(workerCtx, func(ctx context.Context) {
-		(&workers.Worker[*events.Message]{
-			Queue:  b.queue,
-			Handle: b.processJob,
-			Logger: b.logger,
-		}).RunOrdered(ctx, b.workers, func(evt *events.Message) string { return evt.Info.Chat.String() }, 5*time.Second)
-	})
+	pool.Start(workerCtx, (&workers.Worker[*events.Message]{
+		Queue:  b.queue,
+		Handle: b.processJob,
+		Logger: b.logger,
+	}).Run)
 
 	if b.autoApproveRequests && len(b.blockedNumbers) > 0 {
 		pool.Go(workerCtx, (&workers.Scheduler{Interval: 30 * time.Second, Task: b.autoApproveOnce}).Run)
 	}
 
 	if b.jobs != nil {
-		pool.Go(workerCtx, func(ctx context.Context) {
-			cleanup := func(ctx context.Context) {
-				if err := b.jobs.Prune(ctx); err != nil && ctx.Err() == nil {
-					b.logger.Warn("queue cleanup failed", "error", err)
-				}
-			}
-			cleanup(ctx)
-			(&workers.Scheduler{Interval: time.Minute, Task: cleanup}).Run(ctx)
-		})
 		pool.Go(workerCtx, (&workers.Scheduler{Interval: queue.PollEvery, Task: b.sweepOnce}).Run)
 	}
 
@@ -511,7 +525,6 @@ func (b *Bot) Run(ctx context.Context) error {
 	}
 
 	<-ctx.Done()
-	pool.Wait()
 	b.cancelPairingSession()
 	b.client.Disconnect()
 	if b.fastStore != nil {
@@ -554,16 +567,6 @@ func (b *Bot) handleEvent(ctx context.Context) whatsmeow.EventHandler {
 			}
 			if targetChat, targetMsgID, newText, isEdit := isEditProtocolMessage(evt); isEdit {
 				go b.handleIncomingEdit(ctx, evt, targetChat, targetMsgID, newText)
-				return
-			}
-			if isNonActionableProtocolEvent(evt) {
-				if b.logger != nil {
-					b.logger.Debug("ignoring non-actionable protocol/sender-key message",
-						"chat", evt.Info.Chat.String(),
-						"sender", evt.Info.Sender.String(),
-						"message_id", evt.Info.ID,
-					)
-				}
 				return
 			}
 			b.rememberViewOnce(ctx, evt)
@@ -688,9 +691,6 @@ func (b *Bot) handleEvent(ctx context.Context) whatsmeow.EventHandler {
 // no durable queue is configured it falls back to a best-effort channel send.
 func (b *Bot) deliverMessage(ctx context.Context, evt *events.Message) {
 	if b.jobs == nil {
-		if b.queue == nil {
-			return
-		}
 		select {
 		case b.queue <- evt:
 		case <-ctx.Done():
@@ -733,7 +733,7 @@ func (b *Bot) deliverMessage(ctx context.Context, evt *events.Message) {
 }
 
 func (b *Bot) sweepOnce(ctx context.Context) {
-	if b.jobProc == nil || b.client == nil || !b.client.IsConnected() {
+	if b.jobProc == nil {
 		return
 	}
 	limit := b.workers
@@ -747,12 +747,15 @@ func (b *Bot) sweepOnce(ctx context.Context) {
 		}
 		return
 	}
-	var batch sync.WaitGroup
-	defer batch.Wait()
+	sem := make(chan struct{}, limit)
 	for _, job := range jobs {
-		batch.Add(1)
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+			return
+		}
 		go func(job queue.Job) {
-			defer batch.Done()
+			defer func() { <-sem }()
 			if err := b.jobProc.ProcessClaimed(ctx, job); err != nil && b.logger != nil {
 				b.logger.Error("recovered job processing failed", "chat", job.ChatJID, "message_id", job.MessageID, "error", err)
 			}
