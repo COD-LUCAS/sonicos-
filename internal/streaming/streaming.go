@@ -153,7 +153,10 @@ func Stream(ctx context.Context, groupJID types.JID, targets []string, wavPath s
 		return fmt.Errorf("open audio: %w", err)
 	}
 
-	call := reuseOrPlace(ctx, c, groupJID, targets)
+	call, err := reuseOrPlace(ctx, c, groupJID, targets)
+	if err != nil {
+		return err
+	}
 	if call == nil {
 		return fmt.Errorf("could not start the group call")
 	}
@@ -281,17 +284,38 @@ func play(call *meowcaller.Call, src meowcaller.AudioSource) {
 	mu.Unlock()
 }
 
-func reuseOrPlace(ctx context.Context, c *meowcaller.Client, groupJID types.JID, targets []string) *meowcaller.Call {
+func reuseOrPlace(ctx context.Context, c *meowcaller.Client, groupJID types.JID, targets []string) (*meowcaller.Call, error) {
 	key := groupJID.String()
 
 	mu.Lock()
 	if active != nil {
-		call := active
+		if activeCallMatchesGroup(activeGroup, key) {
+			call := active
+			mu.Unlock()
+			slog.Info("reusing active group call", "group", key, "call_id", call.ID())
+			return call, nil
+		}
+		oldCall, oldPlayer, oldGroup := active, player, activeGroup
+		active = nil
+		activeGroup = ""
+		player = nil
 		mu.Unlock()
-		slog.Info("reusing active group call", "group", key, "call_id", call.ID())
-		return call
+
+		if oldPlayer != nil {
+			oldPlayer.Stop()
+		}
+		if err := oldCall.Hangup(); err != nil {
+			mu.Lock()
+			if active == nil {
+				active, activeGroup = oldCall, oldGroup
+			}
+			mu.Unlock()
+			return nil, fmt.Errorf("end call in another group: %w", err)
+		}
+		slog.Info("ended active call for another group", "group", oldGroup, "call_id", oldCall.ID())
+	} else {
+		mu.Unlock()
 	}
-	mu.Unlock()
 
 	if len(targets) > maxGroupCallTargets {
 		targets = targets[:maxGroupCallTargets]
@@ -300,7 +324,7 @@ func reuseOrPlace(ctx context.Context, c *meowcaller.Client, groupJID types.JID,
 	call, err := c.GroupCallWithOptions(ctx, targets, meowcaller.GroupCallOptions{GroupJID: key})
 	if err != nil {
 		slog.Error("place group call failed", "group", key, "error", err)
-		return nil
+		return nil, err
 	}
 
 	call.OnEnd(func(reason string) {
@@ -319,5 +343,9 @@ func reuseOrPlace(ctx context.Context, c *meowcaller.Client, groupJID types.JID,
 	activeGroup = key
 	mu.Unlock()
 	slog.Info("group call placed", "group", key, "call_id", call.ID())
-	return call
+	return call, nil
+}
+
+func activeCallMatchesGroup(activeGroup, requestedGroup string) bool {
+	return activeGroup == "" || activeGroup == requestedGroup
 }
