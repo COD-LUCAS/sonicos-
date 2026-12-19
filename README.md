@@ -46,6 +46,7 @@ Configuration is entirely environment-based. `.env.example` contains the full an
 | `COOKIES_B64` | _(empty)_ | Base64-encoded `cookies.txt` (ideal for Railway/Heroku env vars). |
 | `MEDIA_PROXY` | _(empty)_ | Optional HTTP/SOCKS5 proxy URL used only for media downloads (`yt-dlp`/`gallery-dl`). |
 | `TIKTOK_PROXY` | _(empty)_ | Optional proxy override for TikTok URLs when blocked locally by your ISP. |
+| `WHATSAPP_MEDIA_SOCKS5_PROXY` | _(empty)_ | Optional SOCKS5 UDP proxy for WhatsApp voice-call media; the proxy must support UDP ASSOCIATE. |
 
 > **Never commit `.env`.** It is gitignored because it holds your database URL and dashboard password. On Railway/Heroku, set these as environment variables in the host dashboard.
 
