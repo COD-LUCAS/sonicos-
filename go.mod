@@ -10,7 +10,7 @@ require (
 	github.com/mattn/go-sqlite3 v1.14.53
 	github.com/mdp/qrterminal/v3 v3.2.1
 	github.com/polymorfa/hypermeow v0.0.0-20261125063645-23c739686dfb
-	github.com/purpshell/meowcaller v0.0.0-20260906234207-c48c3e2a243c
+	github.com/purpshell/meowcaller v0.0.0-20261208073839-59cb69003f2b
 	github.com/rs/zerolog v1.35.1
 	golang.org/x/image v0.48.0
 	golang.org/x/text v0.44.0
