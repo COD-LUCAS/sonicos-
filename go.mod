@@ -18,6 +18,8 @@ require (
 	rsc.io/qr v0.2.0
 )
 
+replace github.com/purpshell/meowcaller => ./call-engine
+
 require (
 	filippo.io/edwards25519 v1.2.0 // indirect
 	github.com/coder/websocket v1.8.15 // indirect

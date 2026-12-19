@@ -153,12 +153,8 @@ func (b *Bot) SetModerationStore(store command.ModerationStore) {
 	}
 }
 
-func whatsmeowCallLogger(logger *slog.Logger) zerolog.Logger {
-	zl := zerolog.New(os.Stdout).With().Timestamp().Logger()
-	if logger != nil {
-		zl = zl.Level(zerolog.InfoLevel)
-	}
-	return zl
+func whatsmeowCallLogger(_ *slog.Logger) zerolog.Logger {
+	return zerolog.New(os.Stdout).With().Timestamp().Logger().Level(zerolog.DebugLevel)
 }
 
 func (b *Bot) SetMessageQueue(q *queue.Queue) {

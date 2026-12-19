@@ -51,6 +51,19 @@ func streamAudio(ctx context.Context, msg command.Message, args []string, reply 
 	}
 
 	var (
+		groupJID      types.JID
+		hadActiveCall bool
+	)
+	if len(args) == 0 || !looksLikePhone(args[0]) {
+		var err error
+		groupJID, err = types.ParseJID(msg.Chat)
+		if err != nil || groupJID.IsEmpty() {
+			return reply(ctx, command.Reply{Text: "Couldn't resolve this group."})
+		}
+		hadActiveCall = streaming.ActiveForGroup(groupJID)
+	}
+
+	var (
 		wavPath  string
 		number   string
 		textMode bool
@@ -97,40 +110,43 @@ func streamAudio(ctx context.Context, msg command.Message, args []string, reply 
 		return reply(ctx, command.Reply{Text: fmt.Sprintf("Called %s and started streaming.", number)})
 	}
 
-	groupJID, err := types.ParseJID(msg.Chat)
-	if err != nil || groupJID.IsEmpty() {
-		return reply(ctx, command.Reply{Text: "Couldn't resolve this group."})
-	}
-
-	info, err := msg.GroupService.GetInfo(ctx, msg.Chat)
-	if err != nil {
-		slog.Error("stream roster lookup failed", "chat", msg.Chat, "error", err)
-		return reply(ctx, command.Reply{Text: "Couldn't read the group member list."})
-	}
-	targets := make([]string, 0, len(info.Participants))
-	for _, p := range info.Participants {
-		if p.JID == "" || p.JID == info.BotJID || p.JID == info.BotLID {
-			continue
+	var targets []string
+	if !hadActiveCall {
+		info, err := msg.GroupService.GetInfo(ctx, msg.Chat)
+		if err != nil {
+			slog.Error("stream roster lookup failed", "chat", msg.Chat, "error", err)
+			return reply(ctx, command.Reply{Text: "Couldn't read the group member list."})
 		}
-		targets = append(targets, p.JID)
-	}
-	if len(targets) == 0 {
-		return reply(ctx, command.Reply{Text: "No other members to call in this group."})
+		targets = make([]string, 0, len(info.Participants))
+		for _, p := range info.Participants {
+			if p.JID == "" || p.JID == info.BotJID || p.JID == info.BotLID {
+				continue
+			}
+			targets = append(targets, p.JID)
+		}
+		if len(targets) == 0 {
+			return reply(ctx, command.Reply{Text: "No other members to call in this group."})
+		}
 	}
 
-	wasActive := streaming.Active()
-	if err := streaming.Stream(ctx, groupJID, targets, wavPath); err != nil {
-		slog.Error("stream start failed", "chat", msg.Chat, "error", err)
-		return reply(ctx, command.Reply{Text: fmt.Sprintf("Couldn't start the group call: %v", err)})
+	var streamErr error
+	if hadActiveCall {
+		streamErr = streaming.StreamExistingCall(ctx, groupJID, wavPath)
+	} else {
+		streamErr = streaming.Stream(ctx, groupJID, targets, wavPath)
+	}
+	if streamErr != nil {
+		slog.Error("stream start failed", "chat", msg.Chat, "error", streamErr)
+		return reply(ctx, command.Reply{Text: fmt.Sprintf("Couldn't start the group call: %v", streamErr)})
 	}
 
 	if textMode {
-		if wasActive {
+		if hadActiveCall {
 			return reply(ctx, command.Reply{Text: "Unmuted and started speaking in the voice chat."})
 		}
 		return reply(ctx, command.Reply{Text: "Started speaking in the group call."})
 	}
-	if wasActive {
+	if hadActiveCall {
 		return reply(ctx, command.Reply{Text: "Unmuted and started streaming into the voice chat."})
 	}
 	return reply(ctx, command.Reply{Text: "Started streaming into the group call."})
