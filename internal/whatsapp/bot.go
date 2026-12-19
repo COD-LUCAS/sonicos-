@@ -447,16 +447,6 @@ func NewBot(store *sqlstore.Container, processor *command.Processor, workers, qu
 	// meowcaller must wrap the client before it connects so call event handlers
 	// are installed before the receive loop starts.
 	callOptions := []meowcaller.Option{meowcaller.WithLogger(whatsmeowCallLogger(logger))}
-	if proxyURL := strings.TrimSpace(os.Getenv("WHATSAPP_MEDIA_SOCKS5_PROXY")); proxyURL != "" {
-		packetConnFactory, err := newSOCKS5UDPFactory(proxyURL)
-		if err != nil {
-			return nil, fmt.Errorf("configure WhatsApp media UDP proxy: %w", err)
-		}
-		callOptions = append(callOptions, meowcaller.WithMediaPacketConn(packetConnFactory))
-		if logger != nil {
-			logger.Info("WhatsApp media UDP proxy enabled")
-		}
-	}
 	callClient := meowcaller.NewClient(client, callOptions...)
 
 	now := time.Now().UTC()
