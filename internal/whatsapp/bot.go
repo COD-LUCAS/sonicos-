@@ -285,6 +285,11 @@ func (b *Bot) shouldIgnoreIncomingMessage(evt *events.Message) (string, bool) {
 	if ShouldIgnoreMessage(evt) {
 		return "ignored_event", true
 	}
+	_, _, isRevoke := isRevokeProtocolMessage(evt)
+	_, _, _, isEdit := isEditProtocolMessage(evt)
+	if evt.Message != nil && !isRevoke && !isEdit && isNonActionableProtocolEvent(evt) {
+		return "ignored_event", true
+	}
 
 	now := b.currentTime()
 
@@ -734,7 +739,7 @@ func (b *Bot) deliverMessage(ctx context.Context, evt *events.Message) {
 }
 
 func (b *Bot) sweepOnce(ctx context.Context) {
-	if b.jobProc == nil {
+	if b.jobProc == nil || b.client == nil || !b.client.IsConnected() {
 		return
 	}
 	limit := b.workers

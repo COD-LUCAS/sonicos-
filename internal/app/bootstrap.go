@@ -176,9 +176,19 @@ func (a *App) buildServer() *http.Server {
 // (Railway's dynamic PORT or 8080). WriteTimeout is intentionally omitted so
 // long-lived Server-Sent Events (/events) are not cut off.
 func (a *App) newServer(handler http.Handler) *http.Server {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/ready", func(w http.ResponseWriter, r *http.Request) {
+		if a.db == nil || a.db.PingContext(r.Context()) != nil {
+			http.Error(w, "not ready", http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+	mux.Handle("/", handler)
+
 	return &http.Server{
 		Addr:              ":" + a.cfg.Port,
-		Handler:           handler,
+		Handler:           mux,
 		ReadTimeout:       15 * time.Second,
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       120 * time.Second,
