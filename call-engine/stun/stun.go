@@ -537,6 +537,34 @@ func ParseStunErrorCode(data []byte, log ...zerolog.Logger) (uint16, bool) {
 	return 0, false
 }
 
+// ParseStunErrorReason returns the reason text carried by a STUN ERROR-CODE attribute.
+func ParseStunErrorReason(data []byte) (string, bool) {
+	if len(data) < 20 {
+		return "", false
+	}
+	messageType, ok := StunMessageType(data)
+	if !ok || (messageType != MsgAllocateError && messageType != 0x0111) {
+		return "", false
+	}
+	bodyLength := int(binary.BigEndian.Uint16(data[2:4]))
+	end := min(20+bodyLength, len(data))
+	for offset := 20; offset+4 <= end; {
+		attributeType := binary.BigEndian.Uint16(data[offset : offset+2])
+		attributeLength := int(binary.BigEndian.Uint16(data[offset+2 : offset+4]))
+		valueStart := offset + 4
+		valueEnd := valueStart + attributeLength
+		if valueEnd > end {
+			return "", false
+		}
+		if attributeType == attrErrorCode && attributeLength >= 4 {
+			reason := string(data[valueStart+4 : valueEnd])
+			return reason, reason != ""
+		}
+		offset = valueEnd + pad4(attributeLength)
+	}
+	return "", false
+}
+
 // pbTag writes a protobuf field tag.
 func pbTag(out []byte, field, wire uint32) []byte {
 	// Source of truth: https://github.com/oxidezap/whatsapp-rust/blob/41095d4e6ba4610e054e9ede3af1d5e88a83faee/wacore/src/voip/stun.rs#L284-L286

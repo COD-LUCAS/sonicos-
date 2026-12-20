@@ -6,15 +6,35 @@ import (
 	"slices"
 	"sync"
 
+	libopus "github.com/DubbaThonyVibecodes/go-libopus"
+	"github.com/polymorfa/hypermeow/types"
 	"github.com/purpshell/meowcaller/mlow"
 	"github.com/purpshell/meowcaller/rtp"
 	"github.com/purpshell/meowcaller/srtp"
 	"github.com/rs/zerolog"
-	"github.com/polymorfa/hypermeow/types"
 )
 
 type participantAudioDecoder interface {
 	Decode([]byte) []float32
+}
+
+type opusParticipantDecoder struct {
+	mu      sync.Mutex
+	decoder *libopus.Decoder
+}
+
+func (d *opusParticipantDecoder) Decode(packet []byte) []float32 {
+	if d == nil || d.decoder == nil || len(packet) == 0 {
+		return nil
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	pcm := make([]float32, SampleRate*120/1000)
+	n, err := d.decoder.DecodeFloat(packet, pcm, false)
+	if err != nil || n <= 0 {
+		return nil
+	}
+	return pcm[:n]
 }
 
 type decodedParticipantAudio struct {
@@ -217,7 +237,7 @@ func (r *participantReceiveRegistry) ApplyGroupUpdateTransaction(
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.hasGroupUpdate && update.TransactionID <= r.transactionID {
+	if r.hasGroupUpdate && update.TransactionID < r.transactionID {
 		return nil
 	}
 	prepared, err := r.prepareGroupUpdateLocked(update)

@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"sync"
+	"time"
 
 	"github.com/SafwanGanz/Sonicos/internal/functions/ai"
 	"github.com/polymorfa/hypermeow/types"
@@ -23,8 +24,12 @@ var (
 	callUnmuter func(context.Context, string, types.JID) error
 	active      *meowcaller.Call
 	activeGroup string
+	controller  string
+	starting    bool
 	player      *meowcaller.Player
 )
+
+const busyMessage = "Sonicos is busy right now. Try again later when the bot is free."
 
 // SetClient installs the meowcaller engine and registers the inbound-call handler
 // so the bot auto-joins group voice chats it is rung into (muted). It must be
@@ -68,6 +73,44 @@ func ActiveForGroup(groupJID types.JID) bool {
 		activeCallMatchesGroup(activeGroup, groupJID.String())
 }
 
+// BusyMessage is the user-facing response when another call is already active.
+func BusyMessage() string { return busyMessage }
+
+// BusyForCall reports whether callID is competing with a different active call.
+func BusyForCall(callID string) bool {
+	mu.Lock()
+	defer mu.Unlock()
+	return starting || (active != nil && active.State() != meowcaller.CallPhaseEnded && active.ID() != callID)
+}
+
+// Controller returns the current call's stream controller, if one is known.
+func Controller() string {
+	mu.Lock()
+	defer mu.Unlock()
+	return controller
+}
+
+// CanControl reports whether sender matches the person who invited or started
+// the current call. With no active call, a new caller may become controller.
+func CanControl(sender string) bool {
+	mu.Lock()
+	defer mu.Unlock()
+	if active == nil || active.State() == meowcaller.CallPhaseEnded {
+		return true
+	}
+	return sameJID(sender, controller)
+}
+
+func sameJID(a, b string) bool {
+	aJID, aErr := types.ParseJID(a)
+	bJID, bErr := types.ParseJID(b)
+	if aErr != nil || bErr != nil || aJID.IsEmpty() || bJID.IsEmpty() {
+		return a == b && a != ""
+	}
+	aJID, bJID = aJID.ToNonAD(), bJID.ToNonAD()
+	return aJID == bJID || aJID.User == bJID.User
+}
+
 // handleIncoming auto-answers a group voice call the bot is rung into and stays
 // there muted (playing nothing) until a !stream command starts playback.
 func handleIncoming(call *meowcaller.Call) {
@@ -81,23 +124,36 @@ func handleIncoming(call *meowcaller.Call) {
 	call.OnStateChange(func(state meowcaller.CallPhase) {
 		slog.Info("group call state changed", "call_id", call.ID(), "state", state)
 	})
+	call.OnGroupState(func(state meowcaller.GroupCallState) {
+		if state.TransactionID == 0 || call.State() != meowcaller.CallPhaseActive || hasOtherConnectedParticipants(call, state) {
+			return
+		}
+		go leaveWhenCallRemainsEmpty(call, state.TransactionID)
+	})
 	call.OnEnd(func(reason string) {
 		slog.Warn("incoming group call ended", "call_id", call.ID(), "reason", reason)
 		mu.Lock()
 		if active == call {
 			active = nil
 			activeGroup = ""
+			controller = ""
 			player = nil
 		}
 		mu.Unlock()
 	})
 
 	mu.Lock()
-	prev := active
-	prevGroup := activeGroup
-	prevPlayer := player
+	if starting || (active != nil && active.State() != meowcaller.CallPhaseEnded && active != call) {
+		mu.Unlock()
+		slog.Info("rejecting incoming group call while busy", "call_id", call.ID())
+		if err := call.Reject(); err != nil {
+			slog.Warn("reject busy incoming call failed", "call_id", call.ID(), "error", err)
+		}
+		return
+	}
 	active = call
-	activeGroup = ""
+	activeGroup = groupState.GroupJID.ToNonAD().String()
+	controller = call.Peer().String()
 	mu.Unlock()
 
 	slog.Info("sending group call accept", "call_id", call.ID(), "state", call.State())
@@ -105,28 +161,15 @@ func handleIncoming(call *meowcaller.Call) {
 		slog.Error("answer group call failed", "call_id", call.ID(), "state", call.State(), "error", err)
 		mu.Lock()
 		if active == call {
-			if prev == nil || prev.State() == meowcaller.CallPhaseEnded {
-				active = nil
-				activeGroup = ""
-				player = nil
-			} else {
-				active = prev
-				activeGroup = prevGroup
-				player = prevPlayer
-			}
+			active = nil
+			activeGroup = ""
+			controller = ""
+			player = nil
 		}
 		mu.Unlock()
 		return
 	}
 	slog.Info("group call accept sent", "call_id", call.ID(), "state", call.State())
-
-	if prev != nil && prev != call {
-		go func() {
-			if err := prev.Hangup(); err != nil {
-				slog.Warn("hangup previous call failed", "call_id", prev.ID(), "error", err)
-			}
-		}()
-	}
 
 	slog.Info("group call accepted; waiting for media connection", "call_id", call.ID(), "state", call.State())
 }
@@ -161,6 +204,7 @@ func ConvertToWAV(ctx context.Context, data []byte) (string, error) {
 		"-hide_banner", "-loglevel", "error", "-y",
 		"-i", inPath,
 		"-map", "0:a:0", "-vn",
+		"-af", "aresample=resampler=swr:filter_size=64:phase_shift=10:dither_method=triangular",
 		"-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", "-sample_fmt", "s16", "-f", "wav",
 		outPath,
 	)
@@ -203,17 +247,17 @@ func ConvertToWAV(ctx context.Context, data []byte) (string, error) {
 // Stream plays the given WAV file into the group's call, reusing the call the bot
 // is already in (e.g. one it auto-joined when rung) and otherwise starting a group
 // call bound to groupJID that rings the first maxGroupCallTargets members in targets.
-func Stream(ctx context.Context, groupJID types.JID, targets []string, wavPath string) error {
-	return stream(ctx, groupJID, targets, wavPath, true)
+func Stream(ctx context.Context, groupJID types.JID, targets []string, wavPath, controllerJID string) error {
+	return stream(ctx, groupJID, targets, wavPath, true, controllerJID)
 }
 
 // StreamExistingCall plays into a live call already associated with the group.
 // It avoids unexpectedly starting a new call if media preparation outlasts it.
-func StreamExistingCall(ctx context.Context, groupJID types.JID, wavPath string) error {
-	return stream(ctx, groupJID, nil, wavPath, false)
+func StreamExistingCall(ctx context.Context, groupJID types.JID, wavPath, controllerJID string) error {
+	return stream(ctx, groupJID, nil, wavPath, false, controllerJID)
 }
 
-func stream(ctx context.Context, groupJID types.JID, targets []string, wavPath string, allowCreate bool) error {
+func stream(ctx context.Context, groupJID types.JID, targets []string, wavPath string, allowCreate bool, controllerJID string) error {
 	c := Client()
 	if c == nil {
 		return fmt.Errorf("call engine not ready")
@@ -224,7 +268,7 @@ func stream(ctx context.Context, groupJID types.JID, targets []string, wavPath s
 		return fmt.Errorf("open audio: %w", err)
 	}
 
-	call, incoming, err := reuseOrPlace(ctx, c, groupJID, targets, allowCreate)
+	call, incoming, err := reuseOrPlace(ctx, c, groupJID, targets, allowCreate, controllerJID)
 	if err != nil {
 		_ = src.Close()
 		return err
@@ -232,6 +276,13 @@ func stream(ctx context.Context, groupJID types.JID, targets []string, wavPath s
 	if call == nil {
 		_ = src.Close()
 		return fmt.Errorf("could not start the group call")
+	}
+	mu.Lock()
+	isController := active == call && sameJID(controllerJID, controller)
+	mu.Unlock()
+	if !isController {
+		_ = src.Close()
+		return fmt.Errorf("only the call controller can change the stream")
 	}
 	if incoming {
 		mu.Lock()
@@ -314,7 +365,7 @@ func edgeTTS(ctx context.Context, text, voice string) ([]byte, error) {
 
 // StreamNumber places a 1:1 call to the given phone number (e.g. "917306771605")
 // and plays the WAV file into it.
-func StreamNumber(ctx context.Context, number, wavPath string) error {
+func StreamNumber(ctx context.Context, number, wavPath, controllerJID string) error {
 	c := Client()
 	if c == nil {
 		return fmt.Errorf("call engine not ready")
@@ -324,13 +375,41 @@ func StreamNumber(ctx context.Context, number, wavPath string) error {
 	if err != nil {
 		return fmt.Errorf("open audio: %w", err)
 	}
+	mu.Lock()
+	if starting || (active != nil && active.State() != meowcaller.CallPhaseEnded) {
+		mu.Unlock()
+		_ = src.Close()
+		return fmt.Errorf("another call is already active")
+	}
+	starting = true
+	mu.Unlock()
 
 	slog.Info("placing direct call", "number", number)
 	call, err := c.Call(ctx, number)
 	if err != nil {
+		mu.Lock()
+		starting = false
+		mu.Unlock()
 		slog.Error("place direct call failed", "number", number, "error", err)
 		return fmt.Errorf("could not call %s: %w", number, err)
 	}
+	call.OnEnd(func(reason string) {
+		slog.Info("direct call ended", "number", number, "call_id", call.ID(), "reason", reason)
+		mu.Lock()
+		if active == call {
+			active = nil
+			activeGroup = ""
+			controller = ""
+			player = nil
+		}
+		mu.Unlock()
+	})
+	mu.Lock()
+	active = call
+	activeGroup = "direct:" + number
+	controller = controllerJID
+	starting = false
+	mu.Unlock()
 	play(call, src)
 	slog.Info("streaming audio into direct call", "number", number, "call_id", call.ID(), "state", call.State())
 	return nil
@@ -342,6 +421,7 @@ func End(ctx context.Context) error {
 	call := active
 	active = nil
 	activeGroup = ""
+	controller = ""
 	player = nil
 	mu.Unlock()
 
@@ -356,7 +436,7 @@ func End(ctx context.Context) error {
 }
 
 // play subscribes a fresh player to call, stopping any previous one first so only
-// one source plays at a time. Once the source ends, the bot leaves the call.
+// one source plays at a time. The call remains open after playback ends.
 func play(call *meowcaller.Call, src meowcaller.AudioSource) {
 	mu.Lock()
 	old := player
@@ -366,18 +446,69 @@ func play(call *meowcaller.Call, src meowcaller.AudioSource) {
 	}
 	p := meowcaller.NewPlayer()
 	p.OnFinish(func() {
-		go hangupAfterPlayback(call)
+		mu.Lock()
+		if active == call && player == p {
+			player = nil
+		}
+		mu.Unlock()
+		slog.Info("stream playback ended; keeping call open", "call_id", call.ID())
 	})
 	call.Subscribe(p)
-	p.Play(src)
 	mu.Lock()
 	player = p
 	mu.Unlock()
+	p.Play(src)
 }
 
-// hangupAfterPlayback leaves the call that carried this audio, but does not
-// disturb a newer call that may have replaced it before the player finished.
-func hangupAfterPlayback(call *meowcaller.Call) {
+func hasOtherConnectedParticipants(call *meowcaller.Call, state meowcaller.GroupCallState) bool {
+	self := make(map[string]struct{})
+	for _, jid := range call.SelfJIDs() {
+		jid = jid.ToNonAD()
+		if !jid.IsEmpty() {
+			self[jid.String()] = struct{}{}
+			self[jid.User] = struct{}{}
+		}
+	}
+	for _, participant := range state.Participants {
+		jid := participant.JID.ToNonAD()
+		if jid.IsEmpty() || participant.State != "connected" {
+			continue
+		}
+		identities := []types.JID{jid, participant.PN.ToNonAD()}
+		isSelf := false
+		for _, identity := range identities {
+			if identity.IsEmpty() {
+				continue
+			}
+			if _, ok := self[identity.String()]; ok {
+				isSelf = true
+				break
+			}
+			if _, ok := self[identity.User]; ok {
+				isSelf = true
+				break
+			}
+		}
+		if isSelf {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+func leaveWhenCallRemainsEmpty(call *meowcaller.Call, observedTransaction uint32) {
+	time.Sleep(5 * time.Second)
+	mu.Lock()
+	stillActive := active == call
+	mu.Unlock()
+	if !stillActive || call.State() != meowcaller.CallPhaseActive {
+		return
+	}
+	state, ok := call.GroupState()
+	if !ok || state.TransactionID < observedTransaction || hasOtherConnectedParticipants(call, state) {
+		return
+	}
 	mu.Lock()
 	if active != call {
 		mu.Unlock()
@@ -385,61 +516,50 @@ func hangupAfterPlayback(call *meowcaller.Call) {
 	}
 	active = nil
 	activeGroup = ""
+	controller = ""
 	player = nil
 	mu.Unlock()
-
 	if err := call.Hangup(); err != nil {
-		slog.Warn("hangup after stream playback failed", "call_id", call.ID(), "error", err)
+		slog.Warn("hangup empty group call failed", "call_id", call.ID(), "error", err)
 		return
 	}
-	slog.Info("left group call after stream playback", "call_id", call.ID())
+	slog.Info("left group call after all other participants left", "call_id", call.ID())
 }
 
-func reuseOrPlace(ctx context.Context, c *meowcaller.Client, groupJID types.JID, targets []string, allowCreate bool) (*meowcaller.Call, bool, error) {
+func reuseOrPlace(ctx context.Context, c *meowcaller.Client, groupJID types.JID, targets []string, allowCreate bool, controllerJID string) (*meowcaller.Call, bool, error) {
 	key := groupJID.String()
 
 	mu.Lock()
 	if active != nil && active.State() == meowcaller.CallPhaseEnded {
 		active = nil
 		activeGroup = ""
+		controller = ""
 		player = nil
 	}
 	if active != nil {
 		if activeCallMatchesGroup(activeGroup, key) {
 			call := active
 			incoming := activeGroup == ""
+			if incoming {
+				activeGroup = key
+			}
 			mu.Unlock()
 			slog.Info("reusing active group call", "group", key, "call_id", call.ID())
 			return call, incoming, nil
 		}
-		if !allowCreate {
-			mu.Unlock()
-			return nil, false, fmt.Errorf("active call belongs to another group")
-		}
-		oldCall, oldPlayer, oldGroup := active, player, activeGroup
-		active = nil
-		activeGroup = ""
-		player = nil
 		mu.Unlock()
-
-		if oldPlayer != nil {
-			oldPlayer.Stop()
-		}
-		if err := oldCall.Hangup(); err != nil {
-			mu.Lock()
-			if active == nil {
-				active, activeGroup = oldCall, oldGroup
-			}
-			mu.Unlock()
-			return nil, false, fmt.Errorf("end call in another group: %w", err)
-		}
-		slog.Info("ended active call for another group", "group", oldGroup, "call_id", oldCall.ID())
-	} else {
+		return nil, false, fmt.Errorf("active call belongs to another group")
+	}
+	if starting {
 		mu.Unlock()
+		return nil, false, fmt.Errorf("another call is being started")
 	}
 	if !allowCreate {
+		mu.Unlock()
 		return nil, false, fmt.Errorf("the invited group call ended before the audio was ready")
 	}
+	starting = true
+	mu.Unlock()
 
 	if len(targets) > maxGroupCallTargets {
 		targets = targets[:maxGroupCallTargets]
@@ -447,6 +567,9 @@ func reuseOrPlace(ctx context.Context, c *meowcaller.Client, groupJID types.JID,
 	slog.Info("placing group call", "group", key, "targets", len(targets))
 	call, err := c.GroupCallWithOptions(ctx, targets, meowcaller.GroupCallOptions{GroupJID: key})
 	if err != nil {
+		mu.Lock()
+		starting = false
+		mu.Unlock()
 		slog.Error("place group call failed", "group", key, "error", err)
 		return nil, false, err
 	}
@@ -457,14 +580,23 @@ func reuseOrPlace(ctx context.Context, c *meowcaller.Client, groupJID types.JID,
 		if active == call {
 			active = nil
 			activeGroup = ""
+			controller = ""
 			player = nil
 		}
 		mu.Unlock()
+	})
+	call.OnGroupState(func(state meowcaller.GroupCallState) {
+		if state.TransactionID == 0 || call.State() != meowcaller.CallPhaseActive || hasOtherConnectedParticipants(call, state) {
+			return
+		}
+		go leaveWhenCallRemainsEmpty(call, state.TransactionID)
 	})
 
 	mu.Lock()
 	active = call
 	activeGroup = key
+	controller = controllerJID
+	starting = false
 	mu.Unlock()
 	slog.Info("group call placed", "group", key, "call_id", call.ID())
 	return call, false, nil

@@ -25,10 +25,9 @@ func (c AudioCodec) String() string {
 }
 
 // selectAudioCodec maps parsed voip_settings to the codec the media loop should
-// use. Absent settings or an explicit MLow selection keep the call on MLow; only
-// use_mlow_codec_v1=false switches it to Opus.
+// use. MLow is the safe default; only an explicit use_mlow_codec_v1=false selects Opus.
 func selectAudioCodec(vs *signaling.VoipSettings) AudioCodec {
-	if vs == nil || !vs.Present || vs.UseMlowCodecV1 {
+	if vs == nil || !vs.Present || !vs.HasUseMlowCodecV1 || vs.UseMlowCodecV1 {
 		return AudioCodecMlow
 	}
 	return AudioCodecOpus

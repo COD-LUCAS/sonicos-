@@ -21,6 +21,7 @@ require (
 replace github.com/purpshell/meowcaller => ./call-engine
 
 require (
+	github.com/DubbaThonyVibecodes/go-libopus v1.6.1 // indirect
 	filippo.io/edwards25519 v1.2.0 // indirect
 	github.com/coder/websocket v1.8.15 // indirect
 	github.com/hajimehoshi/go-mp3 v0.3.4 // indirect

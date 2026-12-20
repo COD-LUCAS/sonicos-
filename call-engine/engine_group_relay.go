@@ -3,6 +3,7 @@ package meowcaller
 import (
 	"bytes"
 	"fmt"
+	"slices"
 	"sync"
 
 	"github.com/purpshell/meowcaller/rtp"
@@ -10,12 +11,13 @@ import (
 )
 
 type groupRelayAllocateState struct {
-	mu            sync.RWMutex
-	packet        []byte
-	key           []byte
-	transactionID uint32
-	hasGroup      bool
-	hbhFECSSRCs   [2]uint32
+	mu              sync.RWMutex
+	packet          []byte
+	key             []byte
+	participantPIDs []uint32
+	transactionID   uint32
+	hasGroup        bool
+	hbhFECSSRCs     [2]uint32
 }
 
 func newGroupRelayAllocateStateWithHBHFEC(
@@ -62,8 +64,13 @@ func (s *groupRelayAllocateState) ApplyWithSubscriptions(
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.hasGroup && relayUpdate.TransactionID <= s.transactionID {
-		return false, nil
+	if s.hasGroup {
+		if relayUpdate.TransactionID < s.transactionID {
+			return false, nil
+		}
+		if relayUpdate.TransactionID == s.transactionID && slices.Equal(participantPIDs, s.participantPIDs) {
+			return false, nil
+		}
 	}
 	if endpoint == nil || endpoint.relayName == "" || len(endpoint.addresses) == 0 ||
 		endpoint.addresses[0].ipv4 == "" || endpoint.addresses[0].port == 0 {
@@ -77,15 +84,36 @@ func (s *groupRelayAllocateState) ApplyWithSubscriptions(
 	}
 
 	var matched *groupCallRelayEndpoint
+	var sameName *groupCallRelayEndpoint
+	var sameID *groupCallRelayEndpoint
 	for i := range relayUpdate.Endpoints {
 		candidate := &relayUpdate.Endpoints[i]
 		if candidate.RelayName == endpoint.relayName && candidate.IsFNA == endpoint.isFNA {
 			matched = candidate
 			break
 		}
+		if sameName == nil && candidate.RelayName == endpoint.relayName {
+			sameName = candidate
+		}
+		if sameID == nil && candidate.RelayID == endpoint.relayID && candidate.IsFNA == endpoint.isFNA {
+			sameID = candidate
+		}
 	}
 	if matched == nil {
-		return false, fmt.Errorf("meowcaller: active relay %s missing from group allocation", endpoint.relayName)
+		matched = sameName
+	}
+	if matched == nil {
+		matched = sameID
+	}
+	if matched == nil {
+		candidates := make([]string, 0, len(relayUpdate.Endpoints))
+		for _, candidate := range relayUpdate.Endpoints {
+			candidates = append(candidates, fmt.Sprintf("%s(id=%d,fna=%t)", candidate.RelayName, candidate.RelayID, candidate.IsFNA))
+		}
+		return false, fmt.Errorf(
+			"meowcaller: active relay %s(id=%d,fna=%t) missing from group allocation; candidates=%v",
+			endpoint.relayName, endpoint.relayID, endpoint.isFNA, candidates,
+		)
 	}
 	if int(matched.TokenID) >= len(relayUpdate.Tokens) || len(relayUpdate.Tokens[matched.TokenID]) == 0 {
 		return false, fmt.Errorf("meowcaller: group relay token %d is missing", matched.TokenID)
@@ -109,6 +137,7 @@ func (s *groupRelayAllocateState) ApplyWithSubscriptions(
 	}
 	s.packet = append(s.packet[:0], packet...)
 	s.key = append(s.key[:0], relayUpdate.Key...)
+	s.participantPIDs = append(s.participantPIDs[:0], participantPIDs...)
 	s.transactionID = relayUpdate.TransactionID
 	s.hasGroup = true
 	return true, nil
@@ -174,6 +203,18 @@ func groupRelayData(update groupCallUpdate, inbound bool) (*relayData, error) {
 		return nil, fmt.Errorf("meowcaller: group relay has no usable endpoint")
 	}
 	return rd, nil
+}
+
+func groupRelayHasEndpoint(update *groupCallRelay, active relayEndpoint) bool {
+	if update == nil {
+		return false
+	}
+	for _, candidate := range update.Endpoints {
+		if candidate.RelayName == active.relayName && candidate.IsFNA == active.isFNA {
+			return true
+		}
+	}
+	return false
 }
 
 func connectedRemoteParticipantPIDs(update groupCallUpdate, selfID string) []uint32 {

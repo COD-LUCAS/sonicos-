@@ -19,8 +19,10 @@ import (
 // a meowcaller-specific lever, so the parser carries no // Source of truth: port.
 type VoipSettings struct {
 	// UseMlowCodecV1 mirrors encode.use_mlow_codec_v1: true => Meta's 16 kHz MLow
-	// codec, false => RFC Opus. Absent => true (MLow), matching current behavior.
+	// codec, false => RFC Opus. An absent value defaults to MLow.
 	UseMlowCodecV1 bool
+	// HasUseMlowCodecV1 distinguishes an explicit false (Opus) from a missing key.
+	HasUseMlowCodecV1 bool
 	// FrameMs mirrors encode.frame_ms (audio frame duration in ms); 0 if absent.
 	FrameMs int
 	// TargetBitrate mirrors rc.target_bitrate in bits/s; 0 if absent.
@@ -32,8 +34,8 @@ type VoipSettings struct {
 // ParseVoipSettings parses the <voip_settings> JSON content into the codec-relevant
 // subset. An empty blob yields the zero VoipSettings (MLow default); malformed JSON
 // is an error. The values are stringly-typed on the wire ("true"/"60"), so each is
-// converted explicitly; use_mlow_codec_v1 defaults to true (MLow) unless the key is
-// the literal "false".
+// converted explicitly; Opus is selected only when use_mlow_codec_v1 is the literal
+// "false".
 func ParseVoipSettings(raw []byte, log ...zerolog.Logger) (*VoipSettings, error) {
 	lg := pickLog(log)
 	if len(bytes.TrimSpace(raw)) == 0 {
@@ -41,8 +43,8 @@ func ParseVoipSettings(raw []byte, log ...zerolog.Logger) (*VoipSettings, error)
 	}
 	var doc struct {
 		Encode struct {
-			UseMlowCodecV1 string `json:"use_mlow_codec_v1"`
-			FrameMs        string `json:"frame_ms"`
+			UseMlowCodecV1 *string `json:"use_mlow_codec_v1"`
+			FrameMs        string  `json:"frame_ms"`
 		} `json:"encode"`
 		RC struct {
 			TargetBitrate string `json:"target_bitrate"`
@@ -52,14 +54,17 @@ func ParseVoipSettings(raw []byte, log ...zerolog.Logger) (*VoipSettings, error)
 		lg.Warn().Int("bytes", len(raw)).Err(err).Msg("malformed voip_settings json")
 		return nil, fmt.Errorf("signaling: parse voip_settings: %w", err)
 	}
+	useMlowCodecV1 := doc.Encode.UseMlowCodecV1 == nil || *doc.Encode.UseMlowCodecV1 != "false"
 	vs := &VoipSettings{
-		UseMlowCodecV1: doc.Encode.UseMlowCodecV1 != "false",
-		FrameMs:        atoiOrZero(doc.Encode.FrameMs),
-		TargetBitrate:  atoiOrZero(doc.RC.TargetBitrate),
-		Present:        true,
+		UseMlowCodecV1:    useMlowCodecV1,
+		HasUseMlowCodecV1: doc.Encode.UseMlowCodecV1 != nil,
+		FrameMs:           atoiOrZero(doc.Encode.FrameMs),
+		TargetBitrate:     atoiOrZero(doc.RC.TargetBitrate),
+		Present:           true,
 	}
 	lg.Debug().
 		Bool("use_mlow_codec_v1", vs.UseMlowCodecV1).
+		Bool("has_use_mlow_codec_v1", vs.HasUseMlowCodecV1).
 		Int("frame_ms", vs.FrameMs).
 		Int("target_bitrate", vs.TargetBitrate).
 		Msg("parsed voip_settings")

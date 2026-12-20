@@ -144,10 +144,12 @@ type dlOption struct {
 }
 
 type ytdlpSearchResult struct {
-	Title    string
-	URL      string
-	Duration float64
-	Channel  string
+	ID        string
+	Title     string
+	URL       string
+	Duration  float64
+	Channel   string
+	Thumbnail string
 }
 
 type dlPollSession struct {
@@ -799,6 +801,7 @@ func searchYouTube(ctx context.Context, query string, maxResults int) ([]ytdlpSe
 			Duration   float64 `json:"duration"`
 			Channel    string  `json:"channel"`
 			Uploader   string  `json:"uploader"`
+			Thumbnail  string  `json:"thumbnail"`
 			LiveStatus string  `json:"live_status"`
 		} `json:"entries"`
 	}
@@ -827,10 +830,12 @@ func searchYouTube(ctx context.Context, query string, maxResults int) ([]ytdlpSe
 			ch = strings.TrimSpace(e.Uploader)
 		}
 		results = append(results, ytdlpSearchResult{
-			Title:    strings.TrimSpace(e.Title),
-			URL:      watchURL,
-			Duration: e.Duration,
-			Channel:  ch,
+			ID:        strings.TrimSpace(e.ID),
+			Title:     strings.TrimSpace(e.Title),
+			URL:       watchURL,
+			Duration:  e.Duration,
+			Channel:   ch,
+			Thumbnail: strings.TrimSpace(e.Thumbnail),
 		})
 		if len(results) >= maxResults {
 			break

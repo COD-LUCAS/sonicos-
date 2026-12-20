@@ -3,8 +3,8 @@ package meowcaller
 import (
 	"bytes"
 
-	"github.com/purpshell/meowcaller/signaling"
 	"github.com/polymorfa/hypermeow/types"
+	"github.com/purpshell/meowcaller/signaling"
 )
 
 // groupCallUpdate is the control-plane-neutral form of one authoritative
@@ -38,6 +38,28 @@ type groupCallDevice struct {
 	HasPID            bool
 	CapabilityVersion uint32
 	Capability        []byte
+}
+
+func groupCallParticipantsEqual(a, b []groupCallParticipant) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		left, right := a[i], b[i]
+		if left.JID != right.JID || left.PN != right.PN || left.State != right.State ||
+			left.Type != right.Type || len(left.Devices) != len(right.Devices) {
+			return false
+		}
+		for j := range left.Devices {
+			ld, rd := left.Devices[j], right.Devices[j]
+			if ld.JID != rd.JID || ld.Platform != rd.Platform || ld.PID != rd.PID ||
+				ld.HasPID != rd.HasPID || ld.CapabilityVersion != rd.CapabilityVersion ||
+				!bytes.Equal(ld.Capability, rd.Capability) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 type groupCallRelay struct {

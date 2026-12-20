@@ -1,6 +1,7 @@
 package meowcaller
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/binary"
@@ -13,6 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	libopus "github.com/DubbaThonyVibecodes/go-libopus"
 	"github.com/purpshell/meowcaller/diag"
 	"github.com/purpshell/meowcaller/mlow"
 	"github.com/purpshell/meowcaller/relay"
@@ -25,7 +27,7 @@ import (
 
 // The live-relay media loop: connect+allocate to the elected relay, then run the
 // per-frame send/recv loop. Outbound pulls frames from the Call's Player (silence when
-// idle), encodes via MLow + ProtectAudio, and sends to the relay; inbound classifies
+// idle), encodes with the negotiated Opus or MLow codec, and sends to the relay; inbound classifies
 // relay packets, unprotects+decodes RTP, and writes to the Call's sink.
 
 const (
@@ -37,6 +39,85 @@ const (
 type videoReceiveState struct {
 	assembler   rtp.H264AccessUnitAssembler
 	orientation int
+}
+
+type relayMediaLink struct {
+	mu       sync.RWMutex
+	channel  *relay.RelayMediaChannel
+	endpoint relayEndpoint
+}
+
+func newRelayMediaLink(channel *relay.RelayMediaChannel, endpoint relayEndpoint) *relayMediaLink {
+	return &relayMediaLink{channel: channel, endpoint: endpoint}
+}
+
+func (l *relayMediaLink) Send(packet []byte) (int, error) {
+	if l == nil {
+		return 0, fmt.Errorf("meowcaller: relay media link is nil")
+	}
+	l.mu.RLock()
+	channel := l.channel
+	if channel == nil {
+		l.mu.RUnlock()
+		return 0, fmt.Errorf("meowcaller: relay media channel is closed")
+	}
+	n, err := channel.Send(packet)
+	l.mu.RUnlock()
+	return n, err
+}
+
+func (l *relayMediaLink) Recv(buffer []byte) (int, error) {
+	if l == nil {
+		return 0, fmt.Errorf("meowcaller: relay media link is nil")
+	}
+	for {
+		l.mu.RLock()
+		channel := l.channel
+		l.mu.RUnlock()
+		if channel == nil {
+			return 0, fmt.Errorf("meowcaller: relay media channel is closed")
+		}
+		n, err := channel.Recv(buffer)
+		if err == nil {
+			return n, nil
+		}
+		l.mu.RLock()
+		replaced := l.channel != channel
+		l.mu.RUnlock()
+		if replaced {
+			continue
+		}
+		return n, err
+	}
+}
+
+func (l *relayMediaLink) Endpoint() relayEndpoint {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	endpoint := l.endpoint
+	endpoint.addresses = append([]relayAddress(nil), l.endpoint.addresses...)
+	return endpoint
+}
+
+func (l *relayMediaLink) Replace(channel *relay.RelayMediaChannel, endpoint relayEndpoint) {
+	l.mu.Lock()
+	previous := l.channel
+	l.channel = channel
+	l.endpoint = endpoint
+	l.mu.Unlock()
+	if previous != nil && previous != channel {
+		_ = previous.Close()
+	}
+}
+
+func (l *relayMediaLink) Close() {
+	l.mu.Lock()
+	channel := l.channel
+	l.channel = nil
+	l.mu.Unlock()
+	if channel != nil {
+		_ = channel.Close()
+	}
 }
 
 // maybeStartMedia launches the media loop for callID once both the callKey and the relay
@@ -137,11 +218,16 @@ func (e *engine) terminateAfterMediaLoss(callID string, owner *engineCall) {
 // the channel and the allocate bytes (re-sent by the keepalive).
 //
 // NOT VALIDATED: live-relay only.
-func (e *engine) connectAndAllocate(ctx context.Context, rd *relayData, streamSsrcs [9]uint32, inbound bool) (*relay.RelayMediaChannel, []byte, error) {
+func (e *engine) connectAndAllocate(
+	ctx context.Context,
+	rd *relayData,
+	streamSsrcs [9]uint32,
+	inbound bool,
+) (*relay.RelayMediaChannel, []byte, relayEndpoint, error) {
 	log := e.c.log
 	ep := getMediaRelayEndpoint(rd, inbound)
 	if ep == nil || len(ep.addresses) == 0 {
-		return nil, nil, fmt.Errorf("relay has no usable endpoint")
+		return nil, nil, relayEndpoint{}, fmt.Errorf("relay has no usable endpoint")
 	}
 	addr := &net.UDPAddr{IP: net.ParseIP(ep.addresses[0].ipv4), Port: int(ep.addresses[0].port)}
 	e.c.diag.Emit("relay", map[string]any{
@@ -151,17 +237,17 @@ func (e *engine) connectAndAllocate(ctx context.Context, rd *relayData, streamSs
 
 	ch, addr, err := e.dialRelay(ctx, ep.relayName, addr)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, relayEndpoint{}, err
 	}
 	log.Info().Str("relay_name", ep.relayName).Msg("relay DataChannel open")
 
 	if int(ep.tokenID) >= len(rd.relayTokens) || rd.relayTokens[ep.tokenID] == nil {
 		ch.Close()
-		return nil, nil, fmt.Errorf("no relay token #%d", ep.tokenID)
+		return nil, nil, relayEndpoint{}, fmt.Errorf("no relay token #%d", ep.tokenID)
 	}
 	if len(rd.relayKeyASCII) == 0 {
 		ch.Close()
-		return nil, nil, fmt.Errorf("relay has no <key>")
+		return nil, nil, relayEndpoint{}, fmt.Errorf("relay has no <key>")
 	}
 	e.c.diag.Emit("relay", map[string]any{
 		"event": "keying", "token_id": ep.tokenID, "token_count": len(rd.relayTokens),
@@ -171,14 +257,14 @@ func (e *engine) connectAndAllocate(ctx context.Context, rd *relayData, streamSs
 	endpointXor, ok := stun.EncodeXorRelayEndpoint(addr.IP.String(), uint16(addr.Port), log)
 	if !ok {
 		ch.Close()
-		return nil, nil, fmt.Errorf("bad endpoint XOR")
+		return nil, nil, relayEndpoint{}, fmt.Errorf("bad endpoint XOR")
 	}
 	var tx [12]byte
 	_, _ = rand.Read(tx[:])
 	allocate := stun.BuildWasmStunAllocateRequestWithStreamSsrcs(tx, rd.relayTokens[ep.tokenID], endpointXor, streamSsrcs, rd.relayKeyASCII, log)
 	if _, err := ch.Send(allocate); err != nil {
 		ch.Close()
-		return nil, nil, fmt.Errorf("allocate send: %w", err)
+		return nil, nil, relayEndpoint{}, fmt.Errorf("allocate send: %w", err)
 	}
 	log.Info().Int("bytes", len(allocate)).Msg("sent STUN allocate")
 	e.c.diag.Emit("stun", map[string]any{
@@ -186,7 +272,9 @@ func (e *engine) connectAndAllocate(ctx context.Context, rd *relayData, streamSs
 		"tx_id_hex":    hex.EncodeToString(tx[:]),
 		"stream_ssrcs": streamSsrcs,
 	})
-	return ch, allocate, nil
+	activeEndpoint := *ep
+	activeEndpoint.addresses = []relayAddress{{ipv4: addr.IP.String(), port: uint16(addr.Port)}}
+	return ch, allocate, activeEndpoint, nil
 }
 
 type relayConnectResult struct {
@@ -305,11 +393,12 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 	if err != nil {
 		return err
 	}
-	ch, allocate, err := e.connectAndAllocate(ctx, rd, streamSsrcs, inbound)
+	ch, allocate, activeEndpoint, err := e.connectAndAllocate(ctx, rd, streamSsrcs, inbound)
 	if err != nil {
 		return err
 	}
-	defer ch.Close()
+	mediaLink := newRelayMediaLink(ch, activeEndpoint)
+	defer mediaLink.Close()
 	allocateState := newGroupRelayAllocateStateWithHBHFEC(
 		allocate,
 		rd.relayKeyASCII,
@@ -323,7 +412,7 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 		var ptx [12]byte
 		_, _ = rand.Read(ptx[:])
 		initPing := stun.BuildWhatsappPing(ptx, log)
-		_, _ = ch.Send(initPing[:])
+		_, _ = mediaLink.Send(initPing[:])
 		e.c.diag.Emit("stun", map[string]any{
 			"event": "consent_ping_sent", "tx_id_hex": hex.EncodeToString(ptx[:]),
 			"ping_hex": hex.EncodeToString(initPing[:]),
@@ -343,25 +432,68 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 		"participant_id": selfParticipantID,
 	})
 
-	enc := mlow.NewMlowEncoder(mlow.WithLogger(log))
 	e.mu.Lock()
 	m := e.calls[callID]
 	audioReceivers := (*participantReceiveRegistry)(nil)
 	var groupMode atomic.Bool
+	codec := AudioCodecMlow
 	if m != nil {
 		audioReceivers = m.groupReceivers
 		groupMode.Store(m.group)
+		codec = m.codec
 	}
 	e.mu.Unlock()
+	encodeAudio := func(frame []float32) ([]byte, error) {
+		return mlow.NewMlowEncoder(mlow.WithLogger(log)).Encode(frame)
+	}
+	if codec == AudioCodecOpus {
+		enc, encErr := libopus.NewEncoder(SampleRate, 1, libopus.Audio)
+		if encErr != nil {
+			return fmt.Errorf("create 40 kbps Opus encoder: %w", encErr)
+		}
+		if encErr = enc.SetBitrate(40000); encErr != nil {
+			return fmt.Errorf("set Opus bitrate to 40 kbps: %w", encErr)
+		}
+		if encErr = enc.SetComplexity(10); encErr != nil {
+			return fmt.Errorf("set Opus encoder complexity: %w", encErr)
+		}
+		if encErr = enc.SetVBR(true); encErr != nil {
+			return fmt.Errorf("set Opus variable bitrate mode: %w", encErr)
+		}
+		log.Info().Int("bitrate_bps", enc.Bitrate()).Msg("using Opus audio encoder")
+		encodeAudio = func(frame []float32) ([]byte, error) {
+			payload := make([]byte, libopus.MaxPacket)
+			n, encodeErr := enc.EncodeFloat(frame, payload)
+			if encodeErr != nil {
+				return nil, encodeErr
+			}
+			return payload[:n], nil
+		}
+	} else {
+		enc := mlow.NewMlowEncoder(mlow.WithLogger(log))
+		encodeAudio = enc.Encode
+		log.Info().Msg("using MLow audio encoder")
+	}
 	if audioReceivers == nil {
+		decoderFactory := func() participantAudioDecoder {
+			return mlow.NewMlowDecoder(mlow.WithLogger(log))
+		}
+		if codec == AudioCodecOpus {
+			decoderFactory = func() participantAudioDecoder {
+				decoder, decodeErr := libopus.NewDecoder(SampleRate, 1)
+				if decodeErr != nil {
+					log.Error().Err(decodeErr).Msg("create Opus participant decoder failed; falling back to MLow")
+					return mlow.NewMlowDecoder(mlow.WithLogger(log))
+				}
+				return &opusParticipantDecoder{decoder: decoder}
+			}
+		}
 		audioReceivers, err = newParticipantReceiveRegistry(
 			callID,
 			callKey,
 			selfLID,
 			peerLID,
-			func() participantAudioDecoder {
-				return mlow.NewMlowDecoder(mlow.WithLogger(log))
-			},
+			decoderFactory,
 			WithLogger(log),
 		)
 		if err != nil {
@@ -593,21 +725,63 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 				if update != nil && update.Relay != nil {
 					var relayTx [12]byte
 					if _, err := rand.Read(relayTx[:]); err == nil {
-						endpoint := getMediaRelayEndpoint(rd, inbound)
-						allocateSent, err = allocateState.ApplyWithSubscriptions(
-							endpoint,
-							update.Relay,
-							streamSsrcs,
-							appDataSelfSsrc,
-							connectedRemoteParticipantPIDs(*update, audioReceivers.selfID),
-							relayTx,
-							func(packet []byte) error {
-								_, sendErr := ch.Send(packet)
-								return sendErr
-							},
-						)
-						if err != nil {
-							log.Warn().Err(err).Str("call_id", callID).Msg("failed to refresh group relay allocation")
+						participantPIDs := connectedRemoteParticipantPIDs(*update, audioReceivers.selfID)
+						currentEndpoint := mediaLink.Endpoint()
+						if !groupRelayHasEndpoint(update.Relay, currentEndpoint) {
+							newRelayData, refreshErr := groupRelayData(*update, inbound)
+							if refreshErr == nil {
+								newChannel, _, newEndpoint, connectErr := e.connectAndAllocate(ctx, newRelayData, streamSsrcs, inbound)
+								refreshErr = connectErr
+								if refreshErr == nil {
+									var switched bool
+									switched, refreshErr = allocateState.ApplyWithSubscriptions(
+										&newEndpoint,
+										update.Relay,
+										streamSsrcs,
+										appDataSelfSsrc,
+										participantPIDs,
+										relayTx,
+										func(packet []byte) error {
+											_, sendErr := newChannel.Send(packet)
+											return sendErr
+										},
+									)
+									if refreshErr == nil && switched {
+										mediaLink.Replace(newChannel, newEndpoint)
+										allocateSent = true
+										log.Info().Str("call_id", callID).Str("relay_name", newEndpoint.relayName).
+											Str("addr", newEndpoint.addresses[0].ipv4).Uint16("port", newEndpoint.addresses[0].port).
+											Int("participant_subscriptions", len(participantPIDs)).
+											Msg("switched group media to updated relay")
+									} else {
+										_ = newChannel.Close()
+									}
+								}
+							}
+							if refreshErr != nil {
+								log.Warn().Err(refreshErr).Str("call_id", callID).Msg("failed to switch group media relay")
+							}
+						} else {
+							allocateSent, err = allocateState.ApplyWithSubscriptions(
+								&currentEndpoint,
+								update.Relay,
+								streamSsrcs,
+								appDataSelfSsrc,
+								participantPIDs,
+								relayTx,
+								func(packet []byte) error {
+									_, sendErr := mediaLink.Send(packet)
+									return sendErr
+								},
+							)
+							if err != nil {
+								log.Warn().Err(err).Str("call_id", callID).Msg("failed to refresh group relay allocation")
+							} else if allocateSent {
+								log.Debug().Str("call_id", callID).
+									Uint32("group_transaction_id", update.TransactionID).
+									Int("participant_subscriptions", len(participantPIDs)).
+									Msg("refreshed group relay participant subscriptions")
+							}
 						}
 					}
 				}
@@ -625,13 +799,13 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 			}
 			if !allocateSent {
 				if err := allocateState.SendCurrent(func(packet []byte) error {
-					_, sendErr := ch.Send(packet)
+					_, sendErr := mediaLink.Send(packet)
 					return sendErr
 				}); err != nil {
 					return
 				}
 			}
-			_, _ = ch.Send(ping[:])
+			_, _ = mediaLink.Send(ping[:])
 			tickCount++
 			e.c.diag.Emit("stun", map[string]any{
 				"event": "keepalive", "tick": tickCount,
@@ -662,7 +836,7 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 					frame = f
 				}
 			}
-			payload, err := enc.Encode(frame)
+			payload, err := encodeAudio(frame)
 			if err != nil {
 				continue
 			}
@@ -674,7 +848,7 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 				"frame": txCount, "frame_samples": len(frame), "pcm_rms": rmsFloat32(frame),
 				"payload_len": len(payload), "packet_len": len(packet),
 			})
-			if _, err := ch.Send(packet); err != nil {
+			if _, err := mediaLink.Send(packet); err != nil {
 				return
 			}
 			if txCount++; txCount == 1 {
@@ -739,7 +913,7 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 	}
 	vsender := &videoSender{
 		pipe: txVideoPipe, stream: rtp.NewVideoRtpStream(videoSelfSsrc, defaultVideoRtpStepSamples),
-		ch: ch, ssrc: videoSelfSsrc, callID: callID, keyframeRequired: true,
+		ch: mediaLink, ssrc: videoSelfSsrc, callID: callID, keyframeRequired: true,
 		log: log, diag: e.c.diag,
 	}
 	txAppDataPipe, err := NewMediaPipeline(callKey, selfLID, peerLID, appDataSelfSsrc, FrameSamples, WithLogger(log))
@@ -756,7 +930,7 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 				"ts": header.Timestamp, "pt": header.PayloadType, "bytes": len(packet),
 			})
 		}
-		return ch.Send(packet)
+		return mediaLink.Send(packet)
 	})
 	e.mu.Lock()
 	if m := e.calls[callID]; m != nil {
@@ -797,15 +971,16 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 		if _, err := rand.Read(relayTx[:]); err != nil {
 			return fmt.Errorf("generate group relay transaction ID: %w", err)
 		}
+		activeGroupEndpoint := mediaLink.Endpoint()
 		_, err = allocateState.ApplyWithSubscriptions(
-			getMediaRelayEndpoint(rd, inbound),
+			&activeGroupEndpoint,
 			update.Relay,
 			streamSsrcs,
 			appDataSelfSsrc,
 			connectedRemoteParticipantPIDs(*update, audioReceivers.selfID),
 			relayTx,
 			func(packet []byte) error {
-				_, sendErr := ch.Send(packet)
+				_, sendErr := mediaLink.Send(packet)
 				return sendErr
 			},
 		)
@@ -850,7 +1025,7 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 					audioReports,
 					groupMode.Load() && audioReceivers.HasCommittedGroupUpdate(),
 					func(packet []byte) error {
-						_, sendErr := ch.Send(packet)
+						_, sendErr := mediaLink.Send(packet)
 						return sendErr
 					},
 				)
@@ -867,7 +1042,7 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 						videoReports,
 						groupMode.Load() && audioReceivers.HasCommittedGroupUpdate(),
 						func(packet []byte) error {
-							_, sendErr := ch.Send(packet)
+							_, sendErr := mediaLink.Send(packet)
 							return sendErr
 						},
 					)
@@ -890,11 +1065,12 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 
 	buf := make([]byte, 1500)
 	var rtpIn, rtpSeen, unprotectFail, rtpInspect, vidIn, appDataIn, appDataUnprotectFail, videoUnprotectFail, videoFrameIn, videoSinkMissing, rtcpIn, rtcpAuthFail, groupForwardingInvalid uint64
+	lastAllocateResponse := ""
 	for {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		n, err := ch.Recv(buf)
+		n, err := mediaLink.Recv(buf)
 		if err != nil {
 			return fmt.Errorf("relay recv: %w", err)
 		}
@@ -970,9 +1146,38 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 			continue
 		case relay.RelayPacketStun:
 			mt, isStun := stun.StunMessageType(pkt)
+			if isStun && (mt == stun.MsgAllocateSuccess || mt == stun.MsgAllocateError) {
+				responseTx, hasResponseTx := stun.StunTransactionID(pkt)
+				currentTx, hasCurrentTx := stun.StunTransactionID(allocateState.Current())
+				responseKey := fmt.Sprintf("%x:%04x", responseTx, mt)
+				if responseKey != lastAllocateResponse {
+					lastAllocateResponse = responseKey
+					matchesCurrent := hasResponseTx && hasCurrentTx && bytes.Equal(responseTx, currentTx)
+					if mt == stun.MsgAllocateError {
+						fields := log.Warn().
+							Str("call_id", callID).
+							Str("transaction_id", hex.EncodeToString(responseTx)).
+							Bool("matches_current_allocate", matchesCurrent).
+							Int("packet_bytes", n)
+						if code, ok := stun.ParseStunErrorCode(pkt); ok {
+							fields.Uint16("error_code", code)
+						}
+						if reason, ok := stun.ParseStunErrorReason(pkt); ok {
+							fields.Str("error_reason", reason)
+						}
+						fields.Msg("relay rejected allocate")
+					} else {
+						log.Info().
+							Str("call_id", callID).
+							Str("transaction_id", hex.EncodeToString(responseTx)).
+							Bool("matches_current_allocate", matchesCurrent).
+							Msg("relay accepted allocate")
+					}
+				}
+			}
 			if isStun && mt == stun.MsgBindingRequest {
 				resp, answered, err := allocateState.SendBindingSuccess(pkt, func(packet []byte) error {
-					_, sendErr := ch.Send(packet)
+					_, sendErr := mediaLink.Send(packet)
 					return sendErr
 				})
 				if err != nil {
@@ -1104,7 +1309,7 @@ func (e *engine) runMedia(ctx context.Context, callID string, call *Call, callKe
 			if recoveryNeeded && shouldSendVideoPLI(lastVideoPLI, vh.Ssrc, time.Now()) {
 				packet, feedbackErr := videoRtcp.pictureLossIndication(vh.Ssrc)
 				if feedbackErr == nil {
-					_, feedbackErr = ch.Send(packet)
+					_, feedbackErr = mediaLink.Send(packet)
 				}
 				if feedbackErr != nil {
 					log.Warn().Err(feedbackErr).Uint32("ssrc", vh.Ssrc).Msg("failed to request video keyframe after RTP loss")
@@ -1366,7 +1571,7 @@ type videoSender struct {
 	mu               sync.Mutex
 	pipe             *MediaPipeline
 	stream           *rtp.VideoRtpStream
-	ch               *relay.RelayMediaChannel
+	ch               *relayMediaLink
 	ssrc             uint32
 	callID           string
 	frame            uint64

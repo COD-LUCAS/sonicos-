@@ -5,8 +5,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/purpshell/meowcaller/signaling"
 	"github.com/polymorfa/hypermeow/types"
+	"github.com/purpshell/meowcaller/signaling"
 )
 
 // Call is one live direct or group call. A direct call may become an ad-hoc group
@@ -51,6 +51,7 @@ type Call struct {
 // GroupCallState is a sanitized group-call roster. Transaction zero may contain
 // selected outgoing targets before the first authoritative server transaction.
 type GroupCallState struct {
+	GroupJID       types.JID
 	TransactionID  uint32
 	RekeyRequested bool
 	Participants   []GroupCallParticipant
@@ -125,6 +126,14 @@ func (c *Call) Peer() types.JID {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.peer
+}
+
+// SelfJIDs returns the account's phone and LID identities for roster matching.
+func (c *Call) SelfJIDs() []types.JID {
+	if c == nil || c.eng == nil || c.eng.c == nil || c.eng.c.wa == nil || c.eng.c.wa.Store == nil {
+		return nil
+	}
+	return []types.JID{c.eng.c.wa.Store.GetLID(), c.eng.c.wa.Store.GetJID()}
 }
 
 // GroupState returns the latest group-call roster, if this is a group call.
@@ -204,6 +213,7 @@ func (c *Call) setGroupState(state GroupCallState) {
 func groupCallStateFromUpdate(update groupCallUpdate) GroupCallState {
 	// Source of truth: https://github.com/purpshell/meowcaller/blob/a95ab63017f996313ca7e4cfbbfb96fead1717a7/datasheets/api-group-call-state.md#L58-L68
 	state := GroupCallState{
+		GroupJID:       update.GroupJID,
 		TransactionID:  update.TransactionID,
 		RekeyRequested: update.RekeyRequested,
 		Participants:   make([]GroupCallParticipant, len(update.Participants)),

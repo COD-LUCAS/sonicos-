@@ -7,10 +7,10 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/purpshell/meowcaller/signaling"
 	waBinary "github.com/polymorfa/hypermeow/binary"
 	"github.com/polymorfa/hypermeow/proto/waE2E"
 	"github.com/polymorfa/hypermeow/types"
+	"github.com/purpshell/meowcaller/signaling"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -164,9 +164,13 @@ func (e *engine) applyGroupUpdate(update groupCallUpdate) bool {
 			Msg("dropping group update for unknown or ended call")
 		return false
 	}
-	if m.groupUpdate != nil && update.TransactionID <= m.groupUpdate.TransactionID {
-		e.mu.Unlock()
-		return false
+	if m.groupUpdate != nil {
+		if update.TransactionID < m.groupUpdate.TransactionID ||
+			(update.TransactionID == m.groupUpdate.TransactionID &&
+				groupCallParticipantsEqual(update.Participants, m.groupUpdate.Participants)) {
+			e.mu.Unlock()
+			return false
+		}
 	}
 	stored := cloneGroupCallUpdate(update)
 	receivers := m.groupReceivers
@@ -188,9 +192,13 @@ func (e *engine) applyGroupUpdate(update groupCallUpdate) bool {
 		}
 		return false
 	}
-	if m.groupUpdate != nil && update.TransactionID <= m.groupUpdate.TransactionID {
-		e.mu.Unlock()
-		return false
+	if m.groupUpdate != nil {
+		if update.TransactionID < m.groupUpdate.TransactionID ||
+			(update.TransactionID == m.groupUpdate.TransactionID &&
+				groupCallParticipantsEqual(update.Participants, m.groupUpdate.Participants)) {
+			e.mu.Unlock()
+			return false
+		}
 	}
 	m.group = true
 	m.groupUpdate = &stored
@@ -205,6 +213,7 @@ func (e *engine) applyGroupUpdate(update groupCallUpdate) bool {
 	e.c.log.Debug().
 		Str("call_id", update.CallID).
 		Uint32("transaction_id", update.TransactionID).
+		Int("participants", len(stored.Participants)).
 		Bool("has_relay", stored.Relay != nil).
 		Bool("rekey_requested", update.RekeyRequested).
 		Msg("group update installed")

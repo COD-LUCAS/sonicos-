@@ -14,12 +14,12 @@ import (
 	"time"
 	"unsafe"
 
-	"github.com/purpshell/meowcaller/signaling"
 	"github.com/polymorfa/hypermeow"
 	waBinary "github.com/polymorfa/hypermeow/binary"
 	"github.com/polymorfa/hypermeow/proto/waE2E"
 	"github.com/polymorfa/hypermeow/types"
 	"github.com/polymorfa/hypermeow/types/events"
+	"github.com/purpshell/meowcaller/signaling"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -192,7 +192,7 @@ func (e *engine) sendReaction(callID, emoji string) error {
 // entry returns (creating if needed) the per-call state for callID.
 func (e *engine) entry(callID string) *engineCall {
 	if e.calls[callID] == nil {
-		e.calls[callID] = &engineCall{}
+		e.calls[callID] = &engineCall{codec: AudioCodecMlow}
 	}
 	return e.calls[callID]
 }
@@ -616,6 +616,7 @@ func (e *engine) onGroupOffer(ev *events.CallOffer, update groupCallUpdate) {
 	m.group = true
 	m.localVideo = isVideo
 	m.remoteVideo = isVideo
+	e.applyVoipSettingsCodec(m, ev.Data, ev.CallID)
 	creator := m.creator
 	e.mu.Unlock()
 	e.applyGroupUpdate(update)
@@ -1001,6 +1002,7 @@ func (e *engine) applyVoipSettingsCodec(m *engineCall, node *waBinary.Node, call
 		Str("call_id", callID).
 		Str("codec", m.codec.String()).
 		Bool("use_mlow_codec_v1", vs.UseMlowCodecV1).
+		Bool("has_use_mlow_codec_v1", vs.HasUseMlowCodecV1).
 		Msg("selected audio codec from voip_settings")
 }
 
@@ -1024,6 +1026,11 @@ func (e *engine) onCallAck(ack *waBinary.Node) {
 	}
 	if isGroup {
 		// Source of truth: https://github.com/purpshell/meowcaller/blob/7cb6045001dafd2514f53e85cd8c3e419c13adbe/datasheets/voip-initial-group-call.md#L27-L33
+		e.mu.Lock()
+		if m := e.calls[groupUpdate.CallID]; m != nil {
+			e.applyVoipSettingsCodec(m, ack, groupUpdate.CallID)
+		}
+		e.mu.Unlock()
 		e.applyGroupUpdate(groupCallUpdateFromSignaling(*groupUpdate))
 		return
 	}

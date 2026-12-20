@@ -11,6 +11,7 @@ import (
 	command "github.com/SafwanGanz/Sonicos/internal/commands"
 	"github.com/SafwanGanz/Sonicos/internal/functions/privacy"
 	"github.com/SafwanGanz/Sonicos/internal/owner"
+	"github.com/SafwanGanz/Sonicos/internal/streaming"
 	"github.com/polymorfa/hypermeow/proto/waE2E"
 	"github.com/polymorfa/hypermeow/types"
 	"github.com/polymorfa/hypermeow/types/events"
@@ -538,6 +539,19 @@ func (b *Bot) handleIncomingEdit(ctx context.Context, evt *events.Message, targe
 
 func (b *Bot) handleIncomingCallOffer(ctx context.Context, evt *events.CallOffer) {
 	if b == nil || b.client == nil || evt == nil {
+		return
+	}
+	if streaming.BusyForCall(evt.CallID) {
+		if !evt.GroupJID.IsEmpty() && b.sender != nil {
+			busyCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+			defer cancel()
+			_, _, _, err := b.sender.Send(busyCtx, evt.GroupJID.ToNonAD(), &waE2E.Message{
+				ExtendedTextMessage: &waE2E.ExtendedTextMessage{Text: proto.String(streaming.BusyMessage())},
+			})
+			if err != nil && b.logger != nil {
+				b.logger.Warn("busy call reply failed", "group", evt.GroupJID.String(), "call_id", evt.CallID, "error", err)
+			}
+		}
 		return
 	}
 	cfg := privacy.Default().Config()

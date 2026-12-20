@@ -3,6 +3,7 @@ module github.com/purpshell/meowcaller
 go 1.25.0
 
 require (
+	github.com/DubbaThonyVibecodes/go-libopus v1.6.1
 	github.com/hajimehoshi/go-mp3 v0.3.4
 	github.com/pion/datachannel v1.6.0
 	github.com/pion/dtls/v3 v3.1.2
