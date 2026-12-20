@@ -229,6 +229,12 @@ Your linked WhatsApp session lives in the database (a `whatsmeow_*` table in Pos
 
 ---
 
+## Contributors
+
+[![Sonicos contributors](https://contrib.rocks/image?repo=SafwanGanz/Sonicos)](https://github.com/SafwanGanz/Sonicos/graphs/contributors)
+
+---
+
 ## Monitoring and health
 
 - Use `GET /health` for HTTP liveness and `GET /ready` for database readiness. Railway uses `/ready`. Neither endpoint requires a paired WhatsApp account.

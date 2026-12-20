@@ -6,6 +6,7 @@ WORKDIR /src
 
 # CGO is required by the mattn/go-sqlite3 driver.
 COPY go.mod go.sum ./
+COPY call-engine/go.mod call-engine/go.sum ./call-engine/
 RUN go mod download
 
 COPY . .
